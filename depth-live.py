@@ -12,13 +12,16 @@ one process, one browser tab, smooth 60 fps rendering.
 """
 
 import argparse
+import array
 import collections
 import ctypes
 import hashlib
 import io
 import json
 import os
+import re
 import secrets
+import signal
 import sys
 import subprocess
 import shutil
@@ -39,6 +42,83 @@ except ImportError:                      # Python < 3.7
 from urllib.parse import urlparse, parse_qs, urlsplit
 
 FULL = 3.50
+MAX_POST_BYTES = 1 * 1024 * 1024
+
+
+def _parse_float_param(qs, key, default, lo=None, hi=None):
+    raw_list = qs.get(key)
+    if not raw_list or raw_list[0] in (None, ""):
+        return default
+    try:
+        val = float(raw_list[0])
+    except (TypeError, ValueError):
+        raise ValueError("invalid float param: %s" % key)
+    if lo is not None and val < lo:
+        val = lo
+    if hi is not None and val > hi:
+        val = hi
+    return val
+
+
+def _parse_int_param(qs, key, default, lo=None, hi=None):
+    raw_list = qs.get(key)
+    if not raw_list or raw_list[0] in (None, ""):
+        return default
+    try:
+        val = int(raw_list[0])
+    except (TypeError, ValueError):
+        raise ValueError("invalid int param: %s" % key)
+    if lo is not None and val < lo:
+        val = lo
+    if hi is not None and val > hi:
+        val = hi
+    return val
+
+
+def _sanitize_export_name(name, default):
+    raw = str(name or "").strip()
+    if not raw:
+        return default
+    if any(ord(c) < 32 for c in raw) or "/" in raw or "\\" in raw or ":" in raw or ".." in raw:
+        raise ValueError("invalid export output path")
+    cleaned = re.sub(r"[^A-Za-z0-9_.\-\u4e00-\u9fff]", "_", raw).lstrip(".")
+    cleaned = cleaned[:120].strip()
+    if not cleaned:
+        return default
+    return cleaned
+
+
+def _terminate_process_tree(proc):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+    if os.name == "nt":
+        try:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            res = subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                startupinfo=si, timeout=5,
+            )
+            if res.returncode == 0:
+                return
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
 
 
 def find_kb_frames():
@@ -118,9 +198,17 @@ def find_ffmpeg_bin(name="ffmpeg"):
     cands = []
     env_ff = (os.environ.get("DEPTH_FFMPEG") or "").strip().strip('"')
     if env_ff:
-        cands.append(env_ff)
-        cands.append(os.path.join(env_ff, exe))
-        cands.append(os.path.join(env_ff, "bin", exe))
+        if os.path.isdir(env_ff):
+            cands.append(os.path.join(env_ff, exe))
+            cands.append(os.path.join(env_ff, "bin", exe))
+        elif os.path.isfile(env_ff):
+            bn = os.path.basename(env_ff).lower()
+            if bn in (exe.lower(), name.lower()):
+                cands.append(env_ff)
+            else:
+                cands.append(os.path.join(os.path.dirname(env_ff), exe))
+        else:
+            cands.append(os.path.join(os.path.dirname(env_ff), exe))
     cands += [shutil.which(name), shutil.which(exe)]
     here = []
     if getattr(sys, "frozen", False):
@@ -155,7 +243,7 @@ def recordings_dir():
     if h:
         return os.path.join(h, "recordings")
     return os.path.join(os.path.expanduser("~"), "Documents", "depth-recordings")
-VERSION = "1.20.0"
+VERSION = "1.21.0"
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
 FILE_SHARE_READ = 0x00000001
@@ -585,6 +673,7 @@ def _hid_xfer_overlapped(h, payload, in_len=65, timeout_ms=400):
                 return False, b""
             if kernel32.WaitForSingleObject(ev_w, int(timeout_ms)) != WAIT_OBJECT_0:
                 kernel32.CancelIoEx(h, ctypes.byref(ov_w))
+                kernel32.GetOverlappedResult(h, ctypes.byref(ov_w), ctypes.byref(nw), True)
                 return False, b""
             if not kernel32.GetOverlappedResult(h, ctypes.byref(ov_w), ctypes.byref(nw), False):
                 return False, b""
@@ -603,6 +692,7 @@ def _hid_xfer_overlapped(h, payload, in_len=65, timeout_ms=400):
                 return True, b""
             if kernel32.WaitForSingleObject(ev_r, min(int(timeout_ms), 250)) != WAIT_OBJECT_0:
                 kernel32.CancelIoEx(h, ctypes.byref(ov_r))
+                kernel32.GetOverlappedResult(h, ctypes.byref(ov_r), ctypes.byref(nr), True)
                 return True, b""
             if not kernel32.GetOverlappedResult(h, ctypes.byref(ov_r), ctypes.byref(nr), False):
                 return True, b""
@@ -836,6 +926,218 @@ def _sanitize_game_auto(raw, base=None):
     return out
 
 
+DEFAULT_RT_CFG = {
+    "act_mm": 0.40,
+    "rt_up": 0.20,
+    "rt_down": 0.20,
+    "top_dz": 0.10,
+    "bottom_dz": 0.10,
+    "continuous": True,
+    "full_mm": 3.50,
+}
+
+DEFAULT_BASELINE_CFG = {
+    "act_mm": 1.20,
+    "rt_up": 0.0,
+    "rt_down": 0.0,
+    "top_dz": 0.05,
+    "bottom_dz": 0.0,
+    "continuous": False,
+    "full_mm": 3.50,
+}
+
+
+def _rt_normalize_cfg(cfg, full_mm=3.50):
+    raw = cfg if isinstance(cfg, dict) else {}
+    def _num(key, default, lo, hi):
+        v = raw.get(key, default)
+        if v is None:
+            return default
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return default
+        return round(max(lo, min(hi, f)), 3)
+
+    fmm = _num("full_mm", full_mm, 1.0, 5.0)
+    act = _num("act_mm", 0.40, 0.05, max(0.10, fmm - 0.05))
+    r_up_raw = raw.get("rt_up", DEFAULT_RT_CFG["rt_up"])
+    if r_up_raw is None or (isinstance(r_up_raw, (int, float)) and r_up_raw <= 0.0):
+        rt_up = 0.0
+    else:
+        try:
+            fv = float(r_up_raw)
+            rt_up = 0.0 if fv <= 0.0 else round(max(0.02, min(fmm, fv)), 3)
+        except (TypeError, ValueError):
+            rt_up = 0.20
+    if rt_up <= 0.0:
+        rt_down = 0.0
+    else:
+        r_dn_raw = raw.get("rt_down")
+        if r_dn_raw is None:
+            rt_down = rt_up
+        else:
+            try:
+                fv = float(r_dn_raw)
+                rt_down = rt_up if fv <= 0.0 else round(max(0.02, min(fmm, fv)), 3)
+            except (TypeError, ValueError):
+                rt_down = rt_up
+    top_dz = _num("top_dz", 0.10, 0.0, 1.0)
+    bot_dz = _num("bottom_dz", 0.10, 0.0, 1.0)
+    cont = bool(raw.get("continuous", True)) if rt_up > 0.0 else False
+    return {
+        "act_mm": act, "rt_up": rt_up, "rt_down": rt_down,
+        "top_dz": top_dz, "bottom_dz": bot_dz,
+        "continuous": cont, "full_mm": fmm,
+    }
+
+
+def _rt_simulate_key(ts, depths, cfg, want_details=True):
+    """Simulate a single magnetic switch travel curve with sub-frame linear interpolation."""
+    c = _rt_normalize_cfg(cfg, cfg.get("full_mm", 3.50) if isinstance(cfg, dict) else 3.50)
+    n = min(len(ts), len(depths))
+    if n <= 0:
+        return {"states": [], "edges": [], "segments": [], "hold_drops": [], "chatter": []}
+    act = c["act_mm"]
+    rt_up = c["rt_up"]
+    rt_down = c["rt_down"]
+    top_dz = c["top_dz"]
+    bot_cap = top_dz if c["full_mm"] - c["bottom_dz"] < top_dz else (c["full_mm"] - c["bottom_dz"])
+    continuous = c["continuous"]
+    rt_enabled = rt_up > 0.0
+
+    active = False
+    rt_armed = False
+    ext = 0.0
+    states = [False] * n if want_details else None
+    edges = [] if want_details else None
+    segments = []
+    seg_t0 = 0.0
+    seg_i0 = 0
+    seg_peak = 0.0
+    t_prev = ts[0]
+    x_prev = depths[0]
+
+    for i in range(n):
+        t = ts[i]
+        x = depths[i]
+        prev_active = active
+        reason = ""
+        x_th = act
+        if not rt_enabled:
+            if not active and x >= act:
+                active = True
+                reason = "fixed_down"
+            elif active and x < act:
+                active = False
+                reason = "fixed_up"
+        else:
+            if x <= top_dz:
+                if active:
+                    active = False
+                    reason = "top_dz_reset"
+                    x_th = top_dz
+                rt_armed = False
+                ext = x
+            elif not rt_armed:
+                if x >= act:
+                    active = True
+                    rt_armed = True
+                    ext = x
+                    reason = "act_down"
+            elif active:
+                if x > ext:
+                    ext = x
+                release_th = (ext if ext < bot_cap else bot_cap) - rt_up
+                if x <= release_th:
+                    active = False
+                    ext = x
+                    reason = "rt_up"
+                    x_th = release_th
+                    if (not continuous) and (x < act):
+                        rt_armed = False
+            else:
+                if x < ext:
+                    ext = x
+                if (not continuous) and (x < act):
+                    rt_armed = False
+                else:
+                    retrigger_th = ext + rt_down
+                    if x >= retrigger_th:
+                        active = True
+                        ext = x
+                        reason = "rt_down"
+                        x_th = retrigger_th
+        if want_details:
+            states[i] = active
+        if active != prev_active:
+            if i > 0:
+                denom = x - x_prev
+                if -1e-9 < denom < 1e-9:
+                    frac = 0.0
+                else:
+                    frac = (x_th - x_prev) / denom
+                    if frac < 0.0:
+                        frac = 0.0
+                    elif frac > 1.0:
+                        frac = 1.0
+                t_edge = t_prev + (t - t_prev) * frac
+            else:
+                t_edge = t
+            if want_details:
+                edges.append({"t": round(t_edge, 4), "to": active, "idx": i, "reason": reason, "depth": round(x, 3)})
+            if active:
+                seg_t0 = t_edge
+                seg_i0 = i
+                seg_peak = x
+            else:
+                segments.append({
+                    "t0": round(seg_t0, 4), "t1": round(t_edge, 4),
+                    "dur_ms": round(max(0.0, (t_edge - seg_t0) * 1000.0), 2),
+                    "peak_mm": round(seg_peak, 3), "i0": seg_i0, "i1": i,
+                })
+        elif active and x > seg_peak:
+            seg_peak = x
+        t_prev = t
+        x_prev = x
+
+    if active:
+        t_end = ts[n - 1]
+        segments.append({
+            "t0": round(seg_t0, 4), "t1": round(t_end, 4),
+            "dur_ms": round(max(0.0, (t_end - seg_t0) * 1000.0), 2),
+            "peak_mm": round(seg_peak, 3), "i0": seg_i0, "i1": n - 1,
+        })
+
+    hold_drops = []
+    chatter = []
+    chatter_cap = act + 0.25
+    for k, seg in enumerate(segments):
+        if seg["dur_ms"] < 35.0 and seg["peak_mm"] < chatter_cap:
+            chatter.append({
+                "t": seg["t0"], "t_end": seg["t1"],
+                "dur_ms": round(seg["dur_ms"], 1), "peak_mm": round(seg["peak_mm"], 2), "kind": "chatter",
+            })
+        if k + 1 < len(segments) and seg["dur_ms"] >= 80.0:
+            nxt = segments[k + 1]
+            gap_ms = (nxt["t0"] - seg["t1"]) * 1000.0
+            if gap_ms < 60.0:
+                slice_d = depths[seg["i1"]:nxt["i0"] + 1]
+                min_d = min(slice_d) if slice_d else 0.0
+                if min_d > 0.80:
+                    hold_drops.append({
+                        "t": seg["t1"], "t_end": nxt["t0"],
+                        "gap_ms": round(gap_ms, 1), "min_depth": round(min_d, 2), "kind": "hold_drop",
+                    })
+    return {
+        "states": states if want_details else [],
+        "edges": edges if want_details else [],
+        "segments": segments,
+        "hold_drops": hold_drops,
+        "chatter": chatter,
+    }
+
+
 WB_STAGE_DEFAULTS = {
     "kb": {"x": 0.03, "y": 0.66, "scale": 0.85, "alpha": 0.72},
     "mouse": {"x": 0.76, "y": 0.64, "scale": 0.90, "alpha": 0.55, "mopacity": 0.85},
@@ -932,6 +1234,216 @@ def pick_video_file_win32(initial_dir=None):
     return None
 
 
+def _rt_percentile(sorted_vals, q):
+    n = len(sorted_vals)
+    if n <= 0:
+        return 0.0
+    if n == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(1.0, float(q))) * (n - 1)
+    lo = int(pos)
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac
+
+
+def _rt_finger_profile(ts, depths):
+    """Extract personal resting noise, hold jitter, and peak travel distribution."""
+    n = min(len(ts), len(depths))
+    if n <= 0:
+        return {"resting_p95": 0.0, "hold_jitter_p95": 0.0, "hold_jitter_max": 0.0, "peak_p10": 0.0, "peak_p50": 0.0}
+    near_stroke = [False] * n
+    hi_end = -999.0
+    for i in range(n):
+        if depths[i] >= 0.80:
+            hi_end = ts[i] + 0.08
+        if ts[i] <= hi_end:
+            near_stroke[i] = True
+    hi_start = 1e18
+    for i in range(n - 1, -1, -1):
+        if depths[i] >= 0.80:
+            hi_start = ts[i] - 0.08
+        if ts[i] >= hi_start:
+            near_stroke[i] = True
+
+    rest_nz = [depths[i] for i in range(n) if not near_stroke[i] and 0.0 < depths[i] < 0.80]
+    rest_all = rest_nz if rest_nz else ([depths[i] for i in range(n) if not near_stroke[i] and depths[i] < 0.80] or [0.0])
+    rest_all.sort()
+
+    jitters = []
+    i = 0
+    while i < n:
+        if depths[i] >= 1.20:
+            j = i
+            while j < n and depths[j] >= 1.20:
+                j += 1
+            if ts[j - 1] - ts[i] >= 0.15:
+                cutoff = ts[j - 1] - 0.04
+                run_max = depths[i]
+                for k in range(i, j):
+                    if ts[k] > cutoff:
+                        break
+                    v = depths[k]
+                    if v > run_max:
+                        run_max = v
+                    else:
+                        d = run_max - v
+                        if d > 0.0:
+                            jitters.append(d)
+            i = j
+        else:
+            i += 1
+    jitters.sort()
+
+    peaks = []
+    i = 0
+    while i < n:
+        if depths[i] > 0.15:
+            j = i
+            pk = depths[i]
+            while j < n and depths[j] > 0.15:
+                if depths[j] > pk:
+                    pk = depths[j]
+                j += 1
+            if ts[j - 1] - ts[i] >= 0.04 and pk >= 0.80:
+                peaks.append(pk)
+            i = j
+        else:
+            i += 1
+    peaks.sort()
+
+    return {
+        "resting_p95": round(_rt_percentile(rest_all, 0.95), 3),
+        "hold_jitter_p95": round(_rt_percentile(jitters, 0.95), 3),
+        "hold_jitter_max": round(jitters[-1], 3) if jitters else 0.0,
+        "peak_p10": round(_rt_percentile(peaks, 0.10), 3),
+        "peak_p50": round(_rt_percentile(peaks, 0.50), 3),
+    }
+
+
+def _analyze_strafe_edges(seg_a, seg_d, k1="A", k2="D"):
+    pts = []
+    for s in seg_a:
+        pts.append((s["t0"], 0, 1))
+        pts.append((s["t1"], 0, -1))
+    for s in seg_d:
+        pts.append((s["t0"], 1, 1))
+        pts.append((s["t1"], 1, -1))
+    if not pts:
+        return {"count": 0, "clean_count": 0, "clean_pct": None,
+                "overlap_count": 0, "avg_overlap_ms": 0.0, "avg_gap_ms": 0.0, "events": []}
+    pts.sort(key=lambda x: x[0])
+    c0 = 0
+    c1 = 0
+    prev_single = None
+    in_both_t0 = None
+    gap_t0 = None
+    events = []
+    m = len(pts)
+    p = 0
+    while p < m:
+        t = pts[p][0]
+        while p < m and pts[p][0] <= t + 1e-6:
+            _, which, delta = pts[p]
+            if which == 0:
+                c0 += delta
+            else:
+                c1 += delta
+            p += 1
+        d1 = c0 > 0
+        d2 = c1 > 0
+        if d1 and d2:
+            if in_both_t0 is None:
+                in_both_t0 = t
+            gap_t0 = None
+        elif d1 or d2:
+            cur = 0 if d1 else 1
+            if in_both_t0 is not None:
+                if prev_single is not None and prev_single != cur:
+                    ms = round(max(0.0, (t - in_both_t0) * 1000.0), 1)
+                    d_str = "%s->%s" % (k1 if prev_single == 0 else k2, k2 if prev_single == 0 else k1)
+                    events.append({"t0": round(in_both_t0, 3), "t1": round(t, 3),
+                                   "ms": ms, "kind": "overlap", "dir": d_str, "clean": ms <= 15.0})
+                in_both_t0 = None
+            elif gap_t0 is not None and prev_single is not None and prev_single != cur:
+                ms = round(max(0.0, (t - gap_t0) * 1000.0), 1)
+                if ms <= 350.0:
+                    d_str = "%s->%s" % (k1 if prev_single == 0 else k2, k2 if prev_single == 0 else k1)
+                    events.append({"t0": round(gap_t0, 3), "t1": round(t, 3),
+                                   "ms": ms, "kind": "gap", "dir": d_str, "clean": ms <= 45.0})
+            gap_t0 = None
+            prev_single = cur
+        else:
+            in_both_t0 = None
+            if prev_single is not None and gap_t0 is None:
+                gap_t0 = t
+    overlaps = [e for e in events if e["kind"] == "overlap"]
+    gaps = [e for e in events if e["kind"] == "gap"]
+    clean_n = sum(1 for e in events if e["clean"])
+    return {
+        "count": len(events),
+        "clean_count": clean_n,
+        "clean_pct": round(clean_n * 100.0 / len(events), 1) if events else None,
+        "overlap_count": len(overlaps),
+        "avg_overlap_ms": round(sum(e["ms"] for e in overlaps) / len(overlaps), 1) if overlaps else 0.0,
+        "avg_gap_ms": round(sum(e["ms"] for e in gaps) / len(gaps), 1) if gaps else 0.0,
+        "events": events,
+    }
+
+
+def _analyze_mouse_stillness(click_ts, wasd_segments):
+    import bisect
+    n_sh = len(click_ts or [])
+    if n_sh <= 0:
+        return {"shots": 0, "still_count": 0, "still_pct": None}
+    starts_map = [( [s["t0"] for s in segs], segs ) for segs in wasd_segments if segs]
+    still_n = 0
+    for ct in click_ts:
+        moving = False
+        for t0s, segs in starts_map:
+            idx = bisect.bisect_right(t0s, ct) - 1
+            if idx >= 0 and segs[idx]["t0"] <= ct <= segs[idx]["t1"]:
+                moving = True
+                break
+        if not moving:
+            still_n += 1
+    return {
+        "shots": n_sh,
+        "still_count": still_n,
+        "still_pct": round(still_n * 100.0 / n_sh, 1),
+    }
+
+
+def _calc_release_lead_ms(base_segments, sim_segments):
+    if not base_segments or not sim_segments:
+        return 0.0, 0.0
+    leads = []
+    si_start = 0
+    m = len(sim_segments)
+    for b in base_segments:
+        bt0, bt1 = b["t0"], b["t1"]
+        while si_start < m and sim_segments[si_start]["t1"] < bt0 - 0.15:
+            si_start += 1
+        best_ov = 0.0
+        best_s = None
+        k = si_start
+        while k < m and sim_segments[k]["t0"] <= bt1 + 0.15:
+            s = sim_segments[k]
+            ov = min(bt1, s["t1"]) - max(bt0, s["t0"])
+            if ov > best_ov:
+                best_ov = ov
+                best_s = s
+            k += 1
+        if best_s is not None:
+            lead = (bt1 - best_s["t1"]) * 1000.0
+            if -100.0 <= lead <= 150.0:
+                leads.append(lead)
+    if not leads:
+        return 0.0, 0.0
+    leads.sort()
+    return round(sum(leads) / len(leads), 2), round(_rt_percentile(leads, 0.50), 2)
+
+
 class Engine(object):
     def __init__(self):
         self.lock = threading.RLock()   # re-entrant: run_keys holds it while _depth_near locks again
@@ -1013,6 +1525,11 @@ class Engine(object):
         self._wb_analysis_cache = {}
         self._qual_cache = None
         self._qual_t = 0.0
+        self.stop_evt = self.stop_io
+        self.export_starting = False
+        self._sse_cache_key = None
+        self._sse_cache_bytes = b""
+        self.last_video_dir = ""
         self.rec_names = {}
         self.game_auto = _sanitize_game_auto(GAME_AUTO_DEFAULTS)
         self.game_auto_active = ""
@@ -1057,10 +1574,13 @@ class Engine(object):
             ga = raw.get("game_auto")
             if isinstance(ga, dict):
                 self.game_auto = _sanitize_game_auto(ga, GAME_AUTO_DEFAULTS)
+            lvd = str(raw.get("last_video_dir") or "").strip()
+            if lvd:
+                self.last_video_dir = lvd
         except Exception:
             pass
 
-    def update_settings(self, full_mm=None, theme=None, mouse_span=None, mouse_hud=None, kb_hud=None, wb_stage=None, game_auto=None, save=True):
+    def update_settings(self, full_mm=None, theme=None, mouse_span=None, mouse_hud=None, kb_hud=None, wb_stage=None, game_auto=None, last_video_dir=None, save=True):
         with self.lock:
             if full_mm is not None:
                 try:
@@ -1090,6 +1610,10 @@ class Engine(object):
                 self.wb_stage = _sanitize_wb_stage(wb_stage, self.wb_stage)
             if isinstance(game_auto, dict):
                 self.game_auto = _sanitize_game_auto(game_auto, self.game_auto)
+            if last_video_dir is not None:
+                lvd = str(last_video_dir or "").strip()
+                if not lvd or os.path.isdir(lvd):
+                    self.last_video_dir = lvd
             snap = {
                 "full_mm": self.full_mm,
                 "theme": self.theme,
@@ -1098,6 +1622,7 @@ class Engine(object):
                 "kb_hud": dict(self.kb_hud),
                 "wb_stage": dict(self.wb_stage),
                 "game_auto": dict(self.game_auto),
+                "last_video_dir": self.last_video_dir,
             }
             out = dict(snap)
             out["mouse_hud_rev"] = self.mouse_hud_rev
@@ -2741,6 +3266,303 @@ class Engine(object):
             self._wb_analysis_cache[ck] = res
         return res
 
+    def _load_wide_table(self, wide_path, t0=None, t1=None):
+        ts = []
+        keys = []
+        cols = []
+        with io.open(wide_path, encoding="utf-8") as f:
+            hdr = False
+            for line in f:
+                if line.startswith("#"):
+                    continue
+                parts = line.strip().split(",")
+                if not hdr:
+                    hdr = True
+                    keys = [p for p in parts[2:] if p]
+                    cols = [[] for _ in keys]
+                    continue
+                t = float(parts[0])
+                if t0 is not None and t < float(t0) - 1e-6:
+                    continue
+                if t1 is not None and t > float(t1) + 1e-6:
+                    break
+                ts.append(t)
+                n_p = len(parts)
+                for ci in range(len(keys)):
+                    tok = parts[2 + ci] if 2 + ci < n_p else "0.00"
+                    cols[ci].append(0.0 if tok == "0.00" else float(tok))
+        return ts, keys, cols
+
+    def _extract_lmb_clicks(self, wide_path, t0=None, t1=None):
+        _, evts = self._load_mouse_events(wide_path)
+        clicks = []
+        if not evts:
+            return clicks
+        prev_b = 0
+        last_sh = -1.0
+        for et, _, _, bmask, _ in evts:
+            if ((~prev_b) & bmask) & 1 and (et - last_sh) >= 0.04:
+                last_sh = et
+                if (t0 is None or et >= float(t0)) and (t1 is None or et <= float(t1)):
+                    clicks.append(et)
+            prev_b = bmask
+        return clicks
+
+    def _rt_key_lookup(self, keys):
+        kmap = {k.upper(): i for i, k in enumerate(keys)}
+        aliases = {
+            "SHIFT": ("SHIFT", "LSHIFT", "RSHIFT"),
+            "CTRL": ("CTRL", "LCTRL", "RCTRL"),
+            "ALT": ("ALT", "LALT", "RALT"),
+        }
+        def pick(name):
+            u = name.upper()
+            for cand in aliases.get(u, (u,)):
+                if cand in kmap:
+                    return kmap[cand]
+            return None
+        return pick
+
+    def _rt_eval_cfg(self, ts, cols, col_map, pair, clicks, base_sims, cfg, want_details=False):
+        sims = {}
+        total_segs = 0
+        hold_drops = 0
+        chatter = 0
+        lead_vals = []
+        for kn, ci in col_map.items():
+            sr = _rt_simulate_key(ts, cols[ci], cfg, want_details=want_details)
+            sims[kn] = sr
+            total_segs += len(sr["segments"])
+            hold_drops += len(sr["hold_drops"])
+            chatter += len(sr["chatter"])
+            if kn in base_sims:
+                avg_l, _ = _calc_release_lead_ms(base_sims[kn]["segments"], sr["segments"])
+                if sr["segments"] and base_sims[kn]["segments"]:
+                    lead_vals.append(avg_l)
+        if pair and len(pair) >= 2:
+            k1, k2 = pair[0], pair[1]
+            st = _analyze_strafe_edges(
+                sims[k1]["segments"] if k1 in sims else [],
+                sims[k2]["segments"] if k2 in sims else [],
+                k1, k2,
+            )
+        else:
+            st = {"count": 0, "clean_count": 0, "clean_pct": None, "overlap_count": 0,
+                  "avg_overlap_ms": 0.0, "avg_gap_ms": 0.0, "events": []}
+        wasd_segs = [sims[k]["segments"] for k in ("W", "A", "S", "D") if k in sims]
+        sh = _analyze_mouse_stillness(clicks, wasd_segs)
+        avg_lead = round(sum(lead_vals) / len(lead_vals), 2) if lead_vals else 0.0
+        summary = {
+            "clean_pct": st["clean_pct"] if st["clean_pct"] is not None else 0.0,
+            "avg_overlap_ms": st["avg_overlap_ms"],
+            "still_pct": sh["still_pct"] if sh["still_pct"] is not None else 0.0,
+            "shots": sh["shots"],
+            "strafe_count": st["count"],
+            "hold_drops": hold_drops,
+            "chatter": chatter,
+            "total_segments": total_segs,
+            "avg_release_lead_ms": avg_lead,
+        }
+        return summary, sims
+
+    def _rt_caveats(self, ts, cols, col_map):
+        caveats = [
+            "ROG Falchion Ace 75 HE 为单键流式上报 + run_hold 保持机制，双键重叠切换期间旧键抬起斜坡为保持值，重叠缩减属于保守下界参考。",
+            "单键按压、搭键毛刺、按住手抖及先松后按型急停均可基于真实 100 Hz 行程曲线精确仿真。",
+        ]
+        k_a = col_map.get("A")
+        k_d = col_map.get("D")
+        if k_a is not None and k_d is not None and ts:
+            ca, cd = cols[k_a], cols[k_d]
+            act_n = sum(1 for a, d in zip(ca, cd) if a > 0.15 or d > 0.15)
+            ov_n = sum(1 for a, d in zip(ca, cd) if a > 0.25 and d > 0.25)
+            if act_n > 0:
+                pct = round(ov_n * 100.0 / act_n, 1)
+                caveats.append("当前录制 A/D 双键同时深按占比 %.1f%%。" % pct)
+        return caveats
+
+    def wb_rt_sim(self, params=None):
+        params = params if isinstance(params, dict) else {}
+        stamp = params.get("stamp")
+        if stamp and self._safe_stamp(stamp) is None:
+            return {"ok": False, "error": "invalid stamp"}, 400
+        manifest, _, _, wide = self._resolve_wide(stamp)
+        if not manifest or not wide:
+            return {"ok": False, "error": "no recording"}, 404
+        t0 = params.get("t0")
+        t1 = params.get("t1")
+        try:
+            t0 = float(t0) if t0 not in (None, "") else None
+            t1 = float(t1) if t1 not in (None, "") else None
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid time window"}, 400
+        ts, keys, cols = self._load_wide_table(wide, t0=t0, t1=t1)
+        if not ts:
+            return {"ok": False, "error": "empty recording"}, 400
+        pick = self._rt_key_lookup(keys)
+        req_keys = params.get("keys") or ["W", "A", "S", "D"]
+        if not isinstance(req_keys, list) or not req_keys:
+            return {"ok": False, "error": "invalid keys list"}, 400
+        pair = params.get("pair") or ["A", "D"]
+        if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+            pair = ["A", "D"]
+        col_map = {}
+        for rk in list(req_keys) + [pair[0], pair[1]]:
+            ci = pick(str(rk))
+            if ci is not None:
+                col_map[str(rk)] = ci
+        if not col_map:
+            col_map = {k: i for i, k in enumerate(keys[:6])}
+        full_v = self.full_mm
+        cfg = _rt_normalize_cfg(params.get("cfg") or DEFAULT_RT_CFG, full_mm=full_v)
+        base_cfg = _rt_normalize_cfg(params.get("baseline") or DEFAULT_BASELINE_CFG, full_mm=full_v)
+        clicks = self._extract_lmb_clicks(wide, t0=t0, t1=t1)
+        base_sims = {kn: _rt_simulate_key(ts, cols[ci], base_cfg, want_details=False) for kn, ci in col_map.items()}
+        sim_sum, sim_res = self._rt_eval_cfg(ts, cols, col_map, pair, clicks, base_sims, cfg, want_details=False)
+        base_sum, _ = self._rt_eval_cfg(ts, cols, col_map, pair, clicks, base_sims, base_cfg, want_details=False)
+        tracks = {}
+        profile = {}
+        for kn, ci in col_map.items():
+            anoms = sorted(sim_res[kn]["hold_drops"] + sim_res[kn]["chatter"], key=lambda x: x["t"])
+            tracks[kn] = {
+                "sim_segments": [[s["t0"], s["t1"]] for s in sim_res[kn]["segments"]],
+                "base_segments": [[s["t0"], s["t1"]] for s in base_sims[kn]["segments"]],
+                "anomalies": anoms[:100],
+            }
+            profile[kn] = _rt_finger_profile(ts, cols[ci])
+        return {
+            "ok": True,
+            "stamp": manifest.get("stamp"),
+            "cfg": cfg,
+            "baseline": base_cfg,
+            "summary": {
+                "sim": sim_sum,
+                "base": base_sum,
+                "delta": {
+                    "clean_pct": round(sim_sum["clean_pct"] - base_sum["clean_pct"], 1),
+                    "avg_overlap_ms": round(sim_sum["avg_overlap_ms"] - base_sum["avg_overlap_ms"], 1),
+                    "still_pct": round(sim_sum["still_pct"] - base_sum["still_pct"], 1),
+                    "avg_release_lead_ms": round(sim_sum["avg_release_lead_ms"] - base_sum["avg_release_lead_ms"], 2),
+                },
+            },
+            "tracks": tracks,
+            "profile": profile,
+            "caveats": self._rt_caveats(ts, cols, col_map),
+        }, 200
+
+    def wb_rt_recommend(self, params=None):
+        params = params if isinstance(params, dict) else {}
+        stamp = params.get("stamp")
+        if stamp and self._safe_stamp(stamp) is None:
+            return {"ok": False, "error": "invalid stamp"}, 400
+        manifest, _, _, wide = self._resolve_wide(stamp)
+        if not manifest or not wide:
+            return {"ok": False, "error": "no recording"}, 404
+        t0 = params.get("t0")
+        t1 = params.get("t1")
+        try:
+            t0 = float(t0) if t0 not in (None, "") else None
+            t1 = float(t1) if t1 not in (None, "") else None
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid time window"}, 400
+        ts, keys, cols = self._load_wide_table(wide, t0=t0, t1=t1)
+        if not ts:
+            return {"ok": False, "error": "empty recording"}, 400
+        pick = self._rt_key_lookup(keys)
+        full_v = self.full_mm
+        base_cfg = _rt_normalize_cfg(params.get("baseline") or DEFAULT_BASELINE_CFG, full_mm=full_v)
+        clicks = self._extract_lmb_clicks(wide, t0=t0, t1=t1)
+
+        def _score(s, has_pair):
+            lead_sc = max(0.0, min(100.0, (s["avg_release_lead_ms"] / 40.0) * 100.0))
+            if has_pair:
+                w_st = 0.35 if s["shots"] > 0 else 0.0
+                w_lead = 0.20 + (0.35 - w_st)
+                return 0.45 * s["clean_pct"] + w_st * s["still_pct"] + w_lead * lead_sc
+            w_st = 0.35 if s["shots"] > 0 else 0.0
+            return (1.0 - w_st) * lead_sc + w_st * s["still_pct"]
+
+        def _search_group(g_keys, pair):
+            cmap = {}
+            for gk in g_keys:
+                ci = pick(gk)
+                if ci is not None and (pair or max(cols[ci]) > 0.15):
+                    cmap[gk] = ci
+            if not cmap:
+                return {"keys": g_keys, "recommended": None, "profile": {}, "tiers": None}
+            prof = {kn: _rt_finger_profile(ts, cols[ci]) for kn, ci in cmap.items()}
+            rest_max = max((p["resting_p95"] for p in prof.values()), default=0.0)
+            jit_max = max((p["hold_jitter_p95"] for p in prof.values()), default=0.0)
+            top_dz = round(min(0.30, max(0.08, rest_max + 0.04)), 2)
+            base_sims = {kn: _rt_simulate_key(ts, cols[ci], base_cfg, want_details=False) for kn, ci in cmap.items()}
+            has_pair = (len(pair) >= 2 and pair[0] in cmap and pair[1] in cmap)
+            cands = []
+            for act in (0.20, 0.40, 0.60, 0.80, 1.20):
+                if act < top_dz + 0.05:
+                    continue
+                for rup in (0.10, 0.15, 0.20, 0.30, 0.45, 0.60):
+                    cfg = _rt_normalize_cfg({
+                        "act_mm": act, "rt_up": rup, "rt_down": rup,
+                        "top_dz": top_dz, "bottom_dz": 0.10, "continuous": True, "full_mm": full_v,
+                    }, full_mm=full_v)
+                    sm, _ = self._rt_eval_cfg(ts, cols, cmap, pair, clicks, base_sims, cfg, want_details=False)
+                    n_seg = max(1, sm["total_segments"])
+                    err_cnt = sm["hold_drops"] + sm["chatter"]
+                    r_err = err_cnt / float(n_seg)
+                    sc = _score(sm, has_pair)
+                    cands.append({"cfg": cfg, "summary": sm, "score": round(sc, 2), "err_cnt": err_cnt, "r_err": r_err})
+            safe_pool = [c for c in cands if c["err_cnt"] == 0 and c["cfg"]["act_mm"] >= rest_max + 0.20 and c["cfg"]["rt_up"] >= jit_max + 0.10]
+            bal_pool = [c for c in cands if c["err_cnt"] == 0]
+            pro_pool = [c for c in cands if c["r_err"] <= 0.01 and c["err_cnt"] <= 2]
+            cons = max(cands, key=lambda c: (c["cfg"]["act_mm"], c["cfg"]["rt_up"], -c["err_cnt"]))
+            safe_c = max(safe_pool, key=lambda c: (c["score"], c["cfg"]["act_mm"], c["cfg"]["rt_up"])) if safe_pool else cons
+            bal_c = max(bal_pool, key=lambda c: c["score"]) if bal_pool else safe_c
+            pro_c = max(pro_pool, key=lambda c: c["score"]) if pro_pool else bal_c
+            tiers = {
+                "safe": {
+                    "label": "稳健档（零失误）", "cfg": safe_c["cfg"], "summary": safe_c["summary"],
+                    "reason": (("未找到同时满足零失误与完整安全余量的组合，已回退到网格最保守参数，"
+                                "实战前请先沙盒验证。")
+                               if not safe_pool else
+                               ("留出搭键与手抖安全余量（rest95=%.2fmm, jitter95=%.2fmm）"
+                                % (rest_max, jit_max))),
+                    "fallback": not safe_pool,
+                },
+                "balanced": {
+                    "label": "均衡档（推荐）", "cfg": bal_c["cfg"], "summary": bal_c["summary"],
+                    "reason": ("当前录制下未找到零断触/零毛刺组合，已回退到稳健档参数"
+                               if not bal_pool else "当前录制下零断触/零毛刺且急停效率最优"),
+                    "fallback": not bal_pool,
+                },
+                "pro": {
+                    "label": "极限档（赛事级）", "cfg": pro_c["cfg"], "summary": pro_c["summary"],
+                    "reason": ("追求极速松手断触响应" if pro_pool else
+                               "网格内没有满足 ≤1% 风险率的极限档，已回退到均衡档参数"),
+                    "warning": ("检出 %d 次边缘风险事件，实战请先沙盒验证" % pro_c["err_cnt"]) if pro_c["err_cnt"] > 0 else "",
+                    "fallback": not pro_pool,
+                },
+            }
+            return {"keys": list(cmap.keys()), "recommended": bal_c["cfg"], "profile": prof, "tiers": tiers}
+
+        g_ad = _search_group(["A", "D"], ("A", "D"))
+        g_ws = _search_group(["W", "S"], ("W", "S"))
+        g_ut = _search_group(["Shift", "Ctrl", "Space"], ())
+        main_tiers = g_ad.get("tiers") or g_ws.get("tiers") or g_ut.get("tiers")
+        if not main_tiers:
+            return {"ok": False, "error": "no matching keys in recording"}, 400
+        caveat_cols = {gk: pick(gk) for gk in ("A", "D") if pick(gk) is not None}
+        return {
+            "ok": True,
+            "stamp": manifest.get("stamp"),
+            "tiers": main_tiers,
+            "groups": {
+                "ad": {"keys": g_ad["keys"], "recommended": g_ad["recommended"], "profile": g_ad["profile"]},
+                "ws": {"keys": g_ws["keys"], "recommended": g_ws["recommended"], "profile": g_ws["profile"]},
+                "util": {"keys": g_ut["keys"], "recommended": g_ut["recommended"], "profile": g_ut["profile"]},
+            },
+            "caveats": self._rt_caveats(ts, cols, caveat_cols),
+        }, 200
+
     def _seek_wide_before(self, f, data_off, fsize, target_t):
         """Binary-search wide.csv to the start of a line shortly before `target_t`."""
         lo = data_off
@@ -2977,6 +3799,9 @@ class Engine(object):
             return {"ok": False, "error": err or "无法解析视频"}
         with self.lock:
             self.wb_video = meta
+        vdir = os.path.dirname(os.path.abspath(p))
+        if vdir and os.path.isdir(vdir):
+            self.update_settings(last_video_dir=vdir, save=True)
         v0, v1 = meta["start_epoch"], meta["end_epoch"]
         best = None
         pref = None
@@ -3006,7 +3831,7 @@ class Engine(object):
             "stage": _sanitize_wb_stage(self.wb_stage),
         }
 
-    def wb_video_fine_align(self, stamp=None, video_t=None, coarse_offset=0.0, search_s=3.0):
+    def wb_video_fine_align(self, stamp=None, video_t=None, coarse_offset=0.0, search_s=3.0, bandpass=True):
         with self.lock:
             vid = dict(self.wb_video) if self.wb_video else None
         if not vid or not os.path.isfile(vid.get("path") or ""):
@@ -3064,7 +3889,10 @@ class Engine(object):
         vb = min(vdur, va + win_len)
         seg_d = max(4.0, vb - va)
         cmd = [ff, "-v", "error", "-ss", "%.3f" % va, "-t", "%.3f" % seg_d,
-               "-i", vid["path"], "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+               "-i", vid["path"], "-map", "0:a:0"]
+        if bandpass:
+            cmd += ["-af", "highpass=f=600,lowpass=f=4500"]
+        cmd += ["-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
         try:
             si = None
             if os.name == "nt":
@@ -3079,10 +3907,16 @@ class Engine(object):
         bin_s = 0.02
         spb = int(8000 * bin_s)
         n_bins = n_samp // spb
+        samples = array.array("h")
+        samples.frombytes(pcm[:n_bins * spb * 2])
+        if sys.byteorder == "big":
+            samples.byteswap()
         rms = [0.0] * n_bins
+        inv_spb = 1.0 / float(spb)
         for bi in range(n_bins):
-            chunk = struct.unpack_from("<%dh" % spb, pcm, bi * spb * 2)
-            rms[bi] = math.sqrt(sum(x * x for x in chunk) / float(spb))
+            off = bi * spb
+            chunk = samples[off:off + spb]
+            rms[bi] = math.sqrt(sum(x * x for x in chunk) * inv_spb)
         onset = [0.0] * n_bins
         for bi in range(1, n_bins):
             d = rms[bi] - rms[bi - 1]
@@ -3136,14 +3970,11 @@ class Engine(object):
         self._export_cancel.set()
         with self.lock:
             proc = self.export.get("proc")
-            was_running = bool(self.export.get("running"))
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            was_running = bool(self.export.get("running")) or bool(self.export_starting)
+        _terminate_process_tree(proc)
         if proc is not None or was_running:
             with self.lock:
+                self.export_starting = False
                 self.export.update(running=False, msg="\u5df2\u53d6\u6d88", pct=0, proc=None)
             return True
         return False
@@ -3160,12 +3991,15 @@ class Engine(object):
 
     def _run_subproc(self, argv, cwd=None, pct_lo=0, pct_hi=100, label=""):
         si = None
+        kw = {}
         if os.name == "nt":
             si = subprocess.STARTUPINFO()
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        else:
+            kw["start_new_session"] = True
         proc = subprocess.Popen(
             argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            universal_newlines=True, encoding="utf-8", errors="replace", startupinfo=si,
+            universal_newlines=True, encoding="utf-8", errors="replace", startupinfo=si, **kw
         )
         with self.lock:
             self.export["proc"] = proc
@@ -3251,17 +4085,48 @@ class Engine(object):
 
     def start_export(self, params):
         with self.lock:
-            if self.export.get("running"):
+            if self.export.get("running") or self.export_starting:
                 return False, "\u5df2\u6709\u5bfc\u51fa\u4efb\u52a1\u5728\u8fd0\u884c"
-        kb = find_kb_frames()
-        py = find_python(kb)
-        if not kb or not py:
-            return False, ("\u627e\u4e0d\u5230\u6e32\u67d3\u5668\uff1a\u9700\u8981 kb-frames.py \u4e0e "
-                           "Pillow\u3002\u8bf7\u628a kb-frames.py \u653e\u5728 exe \u540c\u76ee\u5f55\uff0c"
-                           "\u5e76\u5b89\u88c5 python -m pip install pillow")
-        manifest, base, _, wide = self._resolve_wide(params.get("stamp"))
-        if not manifest or not wide:
-            return False, "\u8fd8\u6ca1\u6709\u5f55\u5236"
+            self.export_starting = True
+            self._export_cancel.clear()
+        return self._start_export_inner(params)
+
+    def _start_export_inner(self, params):
+        started = False
+        try:
+            kb = find_kb_frames()
+            py = find_python(kb)
+            if not kb or not py:
+                return False, ("\u627e\u4e0d\u5230\u6e32\u67d3\u5668\uff1a\u9700\u8981 kb-frames.py \u4e0e "
+                               "Pillow\u3002\u8bf7\u628a kb-frames.py \u653e\u5728 exe \u540c\u76ee\u5f55\uff0c"
+                               "\u5e76\u5b89\u88c5 python -m pip install pillow")
+            manifest, base, _, wide = self._resolve_wide(params.get("stamp"))
+            if not manifest or not wide:
+                return False, "\u8fd8\u6ca1\u6709\u5f55\u5236"
+            if self._export_cancel.is_set():
+                return False, "\u5df2\u53d6\u6d88"
+            out_default = "depth-%s" % time.strftime("%Y%m%d-%H%M%S")
+            out_name = _sanitize_export_name(params.get("out"), out_default)
+            exports = os.path.join(base, "exports")
+            try:
+                if not os.path.isdir(exports):
+                    os.makedirs(exports)
+            except Exception:
+                exports = base
+            out_path = os.path.join(exports, out_name)
+            base_real = os.path.realpath(exports)
+            target_real = os.path.realpath(out_path)
+            if os.path.commonpath([base_real, target_real]) != base_real or target_real == base_real:
+                raise ValueError("invalid export output path")
+            ok, res = self._launch_export_job(params, manifest, base, wide, kb, py, exports, out_path, base_real)
+            started = ok
+            return ok, res
+        finally:
+            if not started:
+                with self.lock:
+                    self.export_starting = False
+
+    def _launch_export_job(self, params, manifest, base, wide, kb, py, exports, out_path, base_real):
         start = float(params.get("start") or 0.0)
         end = float(params.get("end") or 0.0)
         fps = int(params.get("fps") or 60)
@@ -3307,14 +4172,6 @@ class Engine(object):
         kb_alpha = params.get("kb_alpha")
         ms_alpha = params.get("mouse_alpha")
         mopacity = params.get("mopacity")
-        out_name = params.get("out") or ("depth-%s" % time.strftime("%Y%m%d-%H%M%S"))
-        exports = os.path.join(base, "exports")
-        try:
-            if not os.path.isdir(exports):
-                os.makedirs(exports)
-        except Exception:
-            exports = base
-        out_path = os.path.join(exports, out_name)
 
         def _base_kb_argv(target, extra_fmt=None):
             a = [py, kb, wide, "--fps", str(fps), "--size", size,
@@ -3354,6 +4211,9 @@ class Engine(object):
                 argv += ["--png-only", "--keep-frames"]
             final_out = (out_path + ".webm") if fmt == "webm" else ((out_path + ".mov") if fmt == "prores" else out_path)
             with self.lock:
+                if self._export_cancel.is_set():
+                    return False, "\u5df2\u53d6\u6d88"
+                self.export_starting = False
                 self.export = {"running": True, "pct": 0, "msg": "正在渲染 HUD",
                                "out": final_out, "proc": None, "t0": time.time(),
                                "eta": 0, "error": "", "argv": " ".join(argv)}
@@ -3372,6 +4232,9 @@ class Engine(object):
         if mode == "composite":
             final_out = out_path + "_hud.mp4"
             with self.lock:
+                if self._export_cancel.is_set():
+                    return False, "\u5df2\u53d6\u6d88"
+                self.export_starting = False
                 self.export = {"running": True, "pct": 0, "msg": "准备合成成片",
                                "out": final_out, "proc": None, "t0": time.time(),
                                "eta": 0, "error": ""}
@@ -3406,11 +4269,17 @@ class Engine(object):
             return True, final_out
 
         tdir = out_path + "_tracks"
+        tdir_real = os.path.realpath(tdir)
+        if os.path.commonpath([base_real, tdir_real]) != base_real or tdir_real == base_real:
+            raise ValueError("invalid export output path")
         if not os.path.isdir(tdir):
             os.makedirs(tdir)
         ext_hud = ".webm" if fmt == "webm" else ".mov"
         use_fmt = "webm" if fmt == "webm" else "prores"
         with self.lock:
+            if self._export_cancel.is_set():
+                return False, "\u5df2\u53d6\u6d88"
+            self.export_starting = False
             self.export = {"running": True, "pct": 0, "msg": "准备三轨分开导出",
                            "out": tdir, "proc": None, "t0": time.time(),
                            "eta": 0, "error": ""}
@@ -3757,6 +4626,30 @@ class Engine(object):
                         round(p["speed"]), None if p["rt"] is None else round(p["rt"], 2)])
         return out
 
+    def _sse_sig_locked(self):
+        return (
+            self._abs, self._mouse_abs, self.presses, self.mapping_gen,
+            self.recording, self.auto, self.mouse_hud_rev, self.kb_hud_rev,
+            self.connected, self.pending_label, self.bind_msg, self.notice,
+            self.game_auto_active, round(self.depth_rate, 1), round(self.event_rate, 1),
+            self.mouse_uipi_fallback, self.hid_wake, self.hid_wake_msg,
+        )
+
+    def get_sse_payload(self, cursor, mcursor):
+        with self.lock:
+            sig = self._sse_sig_locked()
+            key = (sig, cursor, mcursor)
+            if self._sse_cache_key == key and self._sse_cache_bytes:
+                return sig, self._sse_cache_bytes, self._abs, self._mouse_abs
+        snap = self.snapshot(cursor, mcursor)
+        payload = ("data: " + json.dumps(snap, separators=(",", ":")) + "\n\n").encode("utf-8")
+        nc = snap["n"]
+        nm = snap["m"]["n"]
+        with self.lock:
+            self._sse_cache_key = (sig, cursor, mcursor)
+            self._sse_cache_bytes = payload
+        return sig, payload, nc, nm
+
     # ---- exports -----------------------------------------------------
     def _resolve_rec_names_locked(self, names=None):
         if names is not None:
@@ -3900,7 +4793,8 @@ class Handler(BaseHTTPRequestHandler):
                    "/unbind", "/strafe", "/settings", "/resetmap", "/reset",
                    "/openfolder", "/quit", "/wb/export", "/wb/cancel", "/wb/delete",
                    "/wb/export/open", "/wb/video/pick", "/wb/video/load",
-                   "/wb/video/clear", "/wb/video/align", "/wb/video/layout")
+                   "/wb/video/clear", "/wb/video/align", "/wb/video/layout",
+                   "/wb/rt_sim", "/wb/rt_recommend")
 
     def _send_video_stream(self):
         with ENGINE.lock:
@@ -3921,13 +4815,24 @@ class Handler(BaseHTTPRequestHandler):
         if rng and rng.startswith("bytes="):
             spec = rng[6:].split(",", 1)[0].strip()
             a_s, b_s = (spec.split("-", 1) + [""])[:2]
-            if a_s == "" and b_s:
-                n = min(size, int(b_s))
-                start = max(0, size - n)
-                end = size - 1
-            else:
-                start = max(0, int(a_s or 0))
-                end = min(size - 1, int(b_s)) if b_s else size - 1
+            try:
+                if a_s == "" and b_s:
+                    n = int(b_s)
+                    if n <= 0:
+                        raise ValueError("non-positive suffix")
+                    n = min(size, n)
+                    start = max(0, size - n)
+                    end = size - 1
+                else:
+                    start = int(a_s or 0)
+                    end = min(size - 1, int(b_s)) if b_s else size - 1
+                    if start < 0 or end < 0:
+                        raise ValueError("negative range")
+            except ValueError:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.end_headers()
+                return
             if start >= size or end < start:
                 self.send_response(416)
                 self.send_header("Content-Range", "bytes */%d" % size)
@@ -4055,12 +4960,16 @@ class Handler(BaseHTTPRequestHandler):
             self.stream()
         elif url.path.startswith("/export/"):
             kind = url.path.rsplit("/", 1)[-1]
+            if kind not in ("wide", "long"):
+                self._send_text(400, "invalid export kind")
+                return
             q = parse_qs(url.query)
             try:
-                step = float((q.get("rate") or ["100"])[0])
-            except ValueError:
-                step = 100.0
-            step = 1.0 / max(10.0, min(500.0, step))
+                rate = _parse_float_param(q, "rate", 100.0, 10.0, 500.0)
+            except ValueError as exc:
+                self._send_text(400, str(exc))
+                return
+            step = 1.0 / rate
             parts = []
             size = 0
             capped = False
@@ -4173,13 +5082,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(ENGINE.wb_info(stamp=stamp))
         elif url.path == "/wb/series":
             q = parse_qs(url.query)
-            step = float((q.get("step") or ["0.02"])[0] or 0.02)
-            limit = int((q.get("limit") or ["1600"])[0] or 1600)
-            stamp = (q.get("stamp") or [None])[0]
-            start = (q.get("start") or [None])[0]
-            end = (q.get("end") or [None])[0]
-            start_v = float(start) if start not in (None, "") else None
-            end_v = float(end) if end not in (None, "") else None
+            try:
+                step = _parse_float_param(q, "step", 0.02, 0.001, 10.0)
+                limit = _parse_int_param(q, "limit", 1600, 1, 10000)
+                stamp = (q.get("stamp") or [None])[0]
+                start_v = _parse_float_param(q, "start", None, 0.0)
+                end_v = _parse_float_param(q, "end", None, 0.0)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
+                return
             try:
                 self._send_json(ENGINE.wb_series(step, limit=limit, stamp=stamp,
                                                  start=start_v, end=end_v))
@@ -4197,9 +5108,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(exc)})
         elif url.path == "/wb/viz":
             q = parse_qs(url.query)
-            stamp = (q.get("stamp") or [None])[0]
-            start = float((q.get("start") or ["0"])[0] or 0.0)
-            end = float((q.get("end") or ["0"])[0] or 0.0)
+            raw_stamp = (q.get("stamp") or [""])[0]
+            stamp = None
+            if raw_stamp:
+                stamp = ENGINE._safe_stamp(raw_stamp)
+                if not stamp or any(c in raw_stamp for c in ("\r", "\n", '"', ";", "/", "\\")):
+                    self._send_text(400, "invalid stamp")
+                    return
+            try:
+                start = _parse_float_param(q, "start", 0.0, 0.0)
+                end = _parse_float_param(q, "end", 0.0, 0.0)
+            except ValueError as exc:
+                self._send_text(400, str(exc))
+                return
             theme = (q.get("theme") or ["ramp"])[0]
             keys_q = [k for k in (q.get("keys") or [""])[0].split(",") if k]
             html_doc = build_wb_viz_html(ENGINE, stamp=stamp, start=start, end=end,
@@ -4207,12 +5128,12 @@ class Handler(BaseHTTPRequestHandler):
             if html_doc is None:
                 self._send_text(404, "no recording")
                 return
+            fname_tag = re.sub(r"[^A-Za-z0-9._-]", "_", stamp or time.strftime("%Y%m%d-%H%M%S"))
             body = html_doc.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Disposition",
-                             'attachment; filename="depth-replay-%s.html"'
-                             % (stamp or time.strftime("%Y%m%d-%H%M%S")))
+                             'attachment; filename="depth-replay-%s.html"' % fname_tag)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -4233,9 +5154,13 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 params = json.loads(raw.decode("utf-8") or "{}")
             except Exception:
-                params = {}
-            ok, msg = ENGINE.start_export(params)
-            self._send_json({"ok": ok, "message": msg})
+                self._send_json({"ok": False, "error": "invalid json"}, status=400)
+                return
+            try:
+                ok, msg = ENGINE.start_export(params)
+                self._send_json({"ok": ok, "message": msg})
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
         elif url.path == "/wb/export/open":
             exports = os.path.join(recordings_dir(), "exports")
             out = (ENGINE.export.get("out") or "")
@@ -4259,7 +5184,11 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/wb/video/stream":
             self._send_video_stream()
         elif url.path == "/wb/video/pick":
-            p = pick_video_file_win32(r"F:\录屏" if os.path.isdir(r"F:\录屏") else None)
+            init_dir = ENGINE.last_video_dir
+            if not init_dir or not os.path.isdir(init_dir):
+                vids = os.path.join(os.path.expanduser("~"), "Videos")
+                init_dir = vids if os.path.isdir(vids) else os.path.expanduser("~")
+            p = pick_video_file_win32(init_dir)
             if not p:
                 self._send_json({"ok": False, "cancelled": True})
             else:
@@ -4281,12 +5210,23 @@ class Handler(BaseHTTPRequestHandler):
                 params = json.loads(raw.decode("utf-8") or "{}")
             except Exception:
                 params = {}
-            self._send_json(ENGINE.wb_video_fine_align(
-                stamp=params.get("stamp"),
-                video_t=params.get("video_t"),
-                coarse_offset=params.get("offset", 0.0),
-                search_s=params.get("search_s", 3.0),
-            ))
+            bp = params.get("bandpass", True)
+            if isinstance(bp, str):
+                bp = bp.strip().lower() not in ("0", "false", "no", "off")
+            else:
+                bp = bool(bp)
+            try:
+                out = ENGINE.wb_video_fine_align(
+                    stamp=params.get("stamp"),
+                    video_t=params.get("video_t"),
+                    coarse_offset=params.get("offset", 0.0),
+                    search_s=params.get("search_s", 3.0),
+                    bandpass=bp,
+                )
+            except (TypeError, ValueError) as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
+                return
+            self._send_json(out)
         elif url.path == "/wb/video/layout":
             raw = getattr(self, "_body", b"") or b"{}"
             try:
@@ -4295,6 +5235,24 @@ class Handler(BaseHTTPRequestHandler):
                 params = {}
             out = ENGINE.update_settings(wb_stage=params, save=True)
             self._send_json({"ok": True, "stage": out.get("wb_stage")})
+        elif url.path in ("/wb/rt_sim", "/wb/rt_recommend"):
+            raw = getattr(self, "_body", b"") or b"{}"
+            try:
+                params = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                self._send_json({"ok": False, "error": "invalid json"}, status=400)
+                return
+            if not isinstance(params, dict):
+                self._send_json({"ok": False, "error": "invalid payload"}, status=400)
+                return
+            try:
+                if url.path == "/wb/rt_sim":
+                    res_obj, st_code = ENGINE.wb_rt_sim(params)
+                else:
+                    res_obj, st_code = ENGINE.wb_rt_recommend(params)
+                self._send_json(res_obj, status=st_code)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
         elif url.path == "/openfolder":
             try:
                 folder = recordings_dir()
@@ -4362,6 +5320,7 @@ class Handler(BaseHTTPRequestHandler):
                 ENGINE.samples = []
                 ENGINE.rec = []
                 ENGINE.rec_mouse = []
+                ENGINE.rec_names = {}
                 ENGINE.rec_t0 = None
                 ENGINE.recent.clear()
                 ENGINE.presses = 0
@@ -4382,7 +5341,18 @@ class Handler(BaseHTTPRequestHandler):
         self._handle("GET")
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self._send_text(400, "invalid content-length")
+            return
+        if length < 0:
+            self._send_text(400, "invalid content-length")
+            return
+        if length > MAX_POST_BYTES:
+            self._send_text(413, "payload too large")
+            return
         self._body = b""
         if length > 0:
             try:
@@ -4397,18 +5367,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
+        self.close_connection = True
         cursor = 0
         mcursor = ENGINE._mouse_abs
+        last_sig = None
+        last_sent = 0.0
         try:
-            while True:
-                snap = ENGINE.snapshot(cursor, mcursor)
-                cursor = snap["n"]
-                mcursor = snap["m"]["n"]
-                ENGINE.last_client = time.time()   # the page is still watching
-                self.wfile.write(("data: " + json.dumps(snap, separators=(",", ":")) +
-                                  "\n\n").encode("utf-8"))
-                self.wfile.flush()
-                time.sleep(0.018)
+            while not ENGINE.stop_io.is_set():
+                sig, payload, nc, nm = ENGINE.get_sse_payload(cursor, mcursor)
+                now = time.perf_counter()
+                if sig != last_sig or (now - last_sent) >= 0.25:
+                    ENGINE.last_client = time.time()   # the page is still watching
+                    self.wfile.write(payload)
+                    self.wfile.flush()
+                    last_sig = sig
+                    last_sent = now
+                    cursor = nc
+                    mcursor = nm
+                ENGINE.stop_io.wait(0.018)
         except Exception:
             return
 
@@ -4514,6 +5490,7 @@ def mouse_overlay_html():
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
+<link rel="icon" href="data:,">
 <title>磁轴深度监测</title>
 <style>
   :root { --u: 46px; --bg:#101215; --fg:#f4f4f5; --dim:rgba(255,255,255,0.48); --acc:#38bdf8; }
@@ -4636,6 +5613,16 @@ PAGE = r"""<!DOCTYPE html>
   table { width:100%; border-collapse:collapse; font-size:11px; }
   th { text-align:left; color:var(--dim); font-weight:500; padding:4px; border-bottom:1px solid rgba(255,255,255,.08); }
   td { padding:4px; color:rgba(255,255,255,.86); }
+  .cal-mask { display:none; position:fixed; inset:0; z-index:70; background:rgba(7,9,13,.76); backdrop-filter:blur(6px);
+              align-items:center; justify-content:center; padding:16px; }
+  .cal-mask.on { display:flex; }
+  .cal-card { width:min(460px, 100%); background:#11151d; border:1px solid rgba(255,255,255,.16); border-radius:14px;
+              padding:18px 20px; box-shadow:0 24px 60px rgba(0,0,0,.65); display:flex; flex-direction:column; gap:12px; }
+  .cal-step { font-size:13px; color:#bae6fd; font-weight:600; }
+  .cal-desc { font-size:13px; line-height:1.6; color:#e2e8f0; background:#0d1017; border:1px solid rgba(255,255,255,.08);
+              border-radius:9px; padding:10px 12px; }
+  .cal-prog { height:7px; background:rgba(255,255,255,.08); border-radius:999px; overflow:hidden; }
+  .cal-prog i { display:block; height:100%; width:0%; background:linear-gradient(90deg,#38bdf8,#34d399); transition:width .25s; }
 </style></head>
 <body>
 <div id="app">
@@ -4745,6 +5732,7 @@ PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="pop-sec">
+          <button class="menu-item" type="button" onclick="closePops(); openRtCalModal()"><span>30 秒 RT 校准录制</span><span style="color:#38bdf8">推荐</span></button>
           <button class="menu-item" type="button" onclick="closePops(); showTip('左键点击键帽再按物理键绑定；右键点击键帽解除单个绑定', 3600)"><span>键位绑定说明</span></button>
           <button class="menu-item" type="button" onclick="closePops(); api('/resetmap').then(()=>location.reload())"><span>重新识别全部键位</span></button>
           <button class="menu-item" type="button" onclick="closePops(); api('/reset').then(()=>location.reload())"><span>清空统计与重录</span></button>
@@ -5387,12 +6375,74 @@ applyKbState();
 fitUnits();
 fitScope();
 </script>
+<div id="rtCalModal" class="cal-mask">
+  <div class="cal-card">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <b style="font-size:15px;color:#f8fafc">30 秒 RT 校准录制向导</b>
+      <span id="rtCalTimer" class="num" style="font-size:14px;color:#38bdf8">30s</span>
+    </div>
+    <div id="rtCalStep" class="cal-step">准备就绪：将依次采集搭键底噪、手抖与急停开火</div>
+    <div id="rtCalDesc" class="cal-desc">点击“开始 30 秒校准”后请按屏幕 3 步引导操作；完成后将自动打开工作台生成专属 RT 参数。</div>
+    <div class="cal-prog"><i id="rtCalBar"></i></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button type="button" class="chip" onclick="closeRtCalModal()">关闭</button>
+      <button type="button" id="rtCalStartBtn" class="chip on" onclick="startRtCal()">开始 30 秒校准</button>
+    </div>
+  </div>
+</div>
+<script>
+let rtCalIv = null;
+function openRtCalModal() {
+  const m = document.getElementById('rtCalModal');
+  if (m) m.classList.add('on');
+}
+function closeRtCalModal() {
+  if (rtCalIv) { clearInterval(rtCalIv); rtCalIv = null; api('/rec/stop').catch(() => {}); }
+  const m = document.getElementById('rtCalModal');
+  if (m) m.classList.remove('on');
+  const btn = document.getElementById('rtCalStartBtn');
+  if (btn) { btn.disabled = false; btn.textContent = '开始 30 秒校准'; }
+}
+function _calPhaseInfo(el) {
+  if (el < 5) return ['Step 1/3 · 0–5s 搭键静息测底噪', '按平时游戏姿势把手指自然放在 WASD 上放松，不要刻意用力按下。'];
+  if (el < 15) return ['Step 2/3 · 5–15s 稳态按住测手抖', '分别按住 A、D、W 各约 3 秒到底，同时正常小幅移动鼠标模拟瞄准。'];
+  return ['Step 3/3 · 15–30s 实战急停开火', '模拟靶场节奏做 10–15 次 A/D 左右急停并点击鼠标左键开火！'];
+}
+function startRtCal() {
+  const btn = document.getElementById('rtCalStartBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '录制中…'; }
+  api('/rec/start').then(() => {
+    const t0 = Date.now();
+    if (rtCalIv) clearInterval(rtCalIv);
+    const tick = () => {
+      const el = (Date.now() - t0) / 1000;
+      const rem = Math.max(0, Math.ceil(30 - el));
+      const [st, dc] = _calPhaseInfo(el);
+      document.getElementById('rtCalTimer').textContent = rem + 's';
+      document.getElementById('rtCalStep').textContent = st;
+      document.getElementById('rtCalDesc').textContent = dc;
+      document.getElementById('rtCalBar').style.width = Math.min(100, el / 30 * 100).toFixed(1) + '%';
+      if (el >= 30) {
+        clearInterval(rtCalIv); rtCalIv = null;
+        document.getElementById('rtCalStep').textContent = '正在保存校准录制并跳转工作台…';
+        api('/rec/stop').then(() => fetch('/wb/list')).then(r => r.json()).then(j => {
+          const stamp = (j && j.items && j.items.length) ? j.items[0].stamp : '';
+          location.href = '/wb?tab=rt&auto_rec=1' + (stamp ? ('&stamp=' + encodeURIComponent(stamp)) : '');
+        }).catch(() => { location.href = '/wb?tab=rt&auto_rec=1'; });
+      }
+    };
+    tick();
+    rtCalIv = setInterval(tick, 200);
+  }).catch(() => { if (btn) { btn.disabled = false; btn.textContent = '开始 30 秒校准'; } });
+}
+</script>
 </body></html>
 """
 
 
 OVERLAY_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
+<link rel="icon" href="data:,">
 <title>磁轴深度 OBS 覆盖层</title>
 <style>
   :root { --u: 58px; --gap: 6px; --op: 0.85; }
@@ -6080,6 +7130,7 @@ requestAnimationFrame(draw);
 
 MOUSE_OVERLAY_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
+<link rel="icon" href="data:,">
 <title>直播设备 · 鼠标垫追踪</title>
 <style>
   :root { --op: 0.62; --mop: 0.90; --acc: #38bdf8; --padw: 306px; --padh: 254px; --sc: 1; }
@@ -6741,7 +7792,7 @@ def single_instance():
 def workbench_html():
     """Segment picker + export workbench for recorded depth data."""
     return (r"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>素材工作台</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>素材工作台</title>
 <style>
   :root { --u:44px; --bg:#0a0c10; --card:#11151d; --card2:#161b26; --edge:rgba(255,255,255,.08);
           --edge-hi:rgba(255,255,255,.16); --fg:#f1f5f9; --dim:#8b95a7; --acc:#38bdf8; --ok:#34d399; --bad:#f43f5e; }
@@ -6931,8 +7982,24 @@ def workbench_html():
              background:rgba(251,191,36,.09); border:1px solid rgba(251,191,36,.32); color:#fde68a; cursor:pointer; }
   .hl-chip:hover { background:rgba(251,191,36,.18); border-color:rgba(251,191,36,.62); color:#fff; }
   .hl-chip b { color:#fbbf24; font-weight:600; }
-  @media (max-width:1120px) { .studio-grid { grid-template-columns:1fr; } .inspector { position:static; } }
-  @media (max-width:920px) { .kpi-grid { grid-template-columns:repeat(2,1fr); } .diag-cols { grid-template-columns:1fr; } }
+  .diag-tabs { display:inline-flex; background:#0b0e14; padding:2px; border-radius:8px; border:1px solid var(--edge); gap:2px; }
+  .diag-tab { height:26px; border:none; background:transparent; color:var(--dim); border-radius:6px; padding:0 11px; font-size:12px; font-weight:600; }
+  .diag-tab.on { background:rgba(56,189,248,.18); color:#e0f2fe; }
+  .rt-ctrl { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:8px; margin-top:10px; background:#0d1017; border:1px solid var(--edge); border-radius:9px; padding:9px 11px; }
+  .rt-tiers { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:10px; }
+  .rt-tier { background:#0d1017; border:1px solid var(--edge); border-radius:9px; padding:10px 12px; display:flex; flex-direction:column; gap:6px; }
+  .rt-tier.bal { border-color:rgba(56,189,248,.52); background:linear-gradient(180deg, rgba(56,189,248,.09), rgba(13,16,23,.95)); }
+  .rt-delta { font-size:11px; margin-left:6px; padding:1px 6px; border-radius:999px; }
+  .rt-delta.good { background:rgba(52,211,153,.16); color:#6ee7b7; }
+  .rt-delta.bad { background:rgba(244,63,94,.16); color:#fda4af; }
+  .rt-caveats { margin-top:10px; padding:8px 11px; border-radius:8px; font-size:11px; color:#bae6fd; background:rgba(56,189,248,.07); border:1px solid rgba(56,189,248,.22); line-height:1.5; }
+  .cal-mask { display:none; position:fixed; inset:0; z-index:70; background:rgba(7,9,13,.76); backdrop-filter:blur(6px); align-items:center; justify-content:center; padding:16px; }
+  .cal-mask.on { display:flex; }
+  .cal-card { width:min(460px,100%); background:#11151d; border:1px solid var(--edge-hi); border-radius:14px; padding:18px 20px; display:flex; flex-direction:column; gap:12px; }
+  .cal-prog { height:7px; background:rgba(255,255,255,.08); border-radius:999px; overflow:hidden; }
+  .cal-prog i { display:block; height:100%; width:0%; background:linear-gradient(90deg,#38bdf8,#34d399); transition:width .25s; }
+  @media (max-width:1120px) { .studio-grid { grid-template-columns:1fr; } .inspector { position:static; } .rt-ctrl { grid-template-columns:repeat(3,1fr); } }
+  @media (max-width:920px) { .kpi-grid { grid-template-columns:repeat(2,1fr); } .diag-cols,.rt-tiers { grid-template-columns:1fr; } }
 </style></head><body>
 <header>
   <h1><span class="brand-dot"></span>素材工作台</h1>
@@ -6973,7 +8040,7 @@ def workbench_html():
         </div>
       </div>
       <div id="vidPathRow">
-        <input id="vidPathIn" placeholder="输入本地录像路径，例如 F:\录屏\Valorant\xxx.mp4" style="flex:1">
+        <input id="vidPathIn" placeholder="输入本地录像路径，例如 C:\Users\你的用户名\Videos\clip.mp4" style="flex:1">
         <button type="button" class="primary" onclick="loadVideoByPath()">加载</button>
       </div>
       <div id="prevStage">
@@ -7121,17 +8188,24 @@ def workbench_html():
   <div id="diagCard" class="card">
     <div class="row" style="justify-content:space-between">
       <div class="row">
-        <span class="sub" style="color:#e4e4e7;font-weight:600">FPS 实战诊断与复盘</span>
-        <span class="sub">急停键对</span>
-        <select id="diagPair" onchange="loadAnalysis()">
-          <option value="A,D">A / D</option>
-          <option value="W,S">W / S</option>
-        </select>
+        <div class="diag-tabs">
+          <button id="diagTabBtn" type="button" class="diag-tab on" onclick="switchDiagTab('diag')">实战诊断</button>
+          <button id="rtTabBtn" type="button" class="diag-tab" onclick="switchDiagTab('rt')">RT 仿真</button>
+        </div>
+        <span id="diagControls" class="row">
+          <span class="sub">急停键对</span>
+          <select id="diagPair" onchange="loadAnalysis()">
+            <option value="A,D">A / D</option>
+            <option value="W,S">W / S</option>
+          </select>
+        </span>
       </div>
       <div class="row">
+        <button type="button" onclick="openWbCalModal()">30 秒 RT 校准</button>
         <button id="exportCardBtn" class="primary" type="button" onclick="exportReviewCard()">一键导出复盘统计图 (PNG)</button>
       </div>
     </div>
+    <div id="diagPanel">
     <div class="kpi-grid">
       <div class="kpi"><div class="kl">急停纯净度</div><div id="k_clean" class="kv num">—</div><div id="k_clean_s" class="ks num">暂无急停切换</div></div>
       <div class="kpi"><div class="kl">平均重叠 / 最差</div><div id="k_ov" class="kv num">—</div><div id="k_ov_s" class="ks num">平均空窗 —</div></div>
@@ -7164,7 +8238,68 @@ def workbench_html():
         </div>
       </div>
     </div>
+    </div>
+    <div id="rtPanel" style="display:none;margin-top:10px">
+      <div class="row" style="justify-content:space-between">
+        <div class="row">
+          <button id="rtRecBtn" class="primary" type="button" onclick="runRtRecommend()">一键生成我的 RT 推荐</button>
+          <div class="seg">
+            <button type="button" onclick="setRtPreset(2.0,0,0,0.05,0,false)">传统机械 2.0mm</button>
+            <button type="button" onclick="setRtPreset(0.8,0.3,0.3,0.12,0.1,true)">稳健 0.8/0.3</button>
+            <button type="button" onclick="setRtPreset(0.4,0.2,0.2,0.1,0.1,true)">均衡 0.4/0.2</button>
+            <button type="button" onclick="setRtPreset(0.2,0.1,0.1,0.08,0.1,true)">极限 0.2/0.1</button>
+          </div>
+        </div>
+        <div class="row">
+          <label class="kchip" style="margin:0"><input id="rtSelOnly" type="checkbox" onchange="runRtSim()">仅当前选区</label>
+          <button id="rtCopyBtn" type="button" onclick="copyRtSummary()">复制参数摘要</button>
+        </div>
+      </div>
+      <div id="rtTierCards" class="rt-tiers"></div>
+      <div class="rt-ctrl">
+        <div class="field"><label>触发点 <b id="rtActV" class="num">0.40</b>mm</label><input id="rtAct" class="srange" type="range" min="0.1" max="3.0" step="0.05" value="0.40" oninput="onRtSlider()"></div>
+        <div class="field"><label>松手断触 <b id="rtUpV" class="num">0.20</b>mm</label><input id="rtUp" class="srange" type="range" min="0" max="1.2" step="0.05" value="0.20" oninput="onRtSlider()"></div>
+        <div class="field"><label>再触深度 <b id="rtDownV" class="num">0.20</b>mm</label><input id="rtDown" class="srange" type="range" min="0" max="1.2" step="0.05" value="0.20" oninput="onRtSlider()"></div>
+        <div class="field"><label>顶部死区 <b id="rtTopDzV" class="num">0.10</b>mm</label><input id="rtTopDz" class="srange" type="range" min="0" max="0.6" step="0.02" value="0.10" oninput="onRtSlider()"></div>
+        <div class="field"><label>底部死区 <b id="rtBotDzV" class="num">0.10</b>mm</label><input id="rtBotDz" class="srange" type="range" min="0" max="0.6" step="0.02" value="0.10" oninput="onRtSlider()"></div>
+        <div class="field"><label>RT 模式</label><label class="kchip on" style="margin:0;justify-content:center"><input id="rtCont" type="checkbox" checked onchange="onRtSlider()">连续 RT</label></div>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi"><div class="kl">急停干净率</div><div class="kv num"><span id="rtKpiClean">—</span><span id="rtKpiCleanD" class="rt-delta"></span></div><div id="rtKpiCleanS" class="ks num">基准 —</div></div>
+        <div class="kpi"><div class="kl">平均急停重叠</div><div class="kv num"><span id="rtKpiOv">—</span><span id="rtKpiOvD" class="rt-delta"></span></div><div id="rtKpiOvS" class="ks num">提前松手 —</div></div>
+        <div class="kpi"><div class="kl">首枪站立率</div><div class="kv num"><span id="rtKpiStill">—</span><span id="rtKpiStillD" class="rt-delta"></span></div><div id="rtKpiStillS" class="ks num">开火统计 —</div></div>
+        <div class="kpi"><div class="kl">误触 / 意外断触</div><div class="kv num"><span id="rtKpiRisk">—</span><span id="rtKpiRiskD" class="rt-delta"></span></div><div id="rtKpiRiskS" class="ks num">点击下方可跳转核查</div></div>
+      </div>
+      <div class="diag-cols" style="grid-template-columns:1fr 1.4fr;margin-top:10px">
+        <div class="diag-box">
+          <div class="sub">误触与意外断触（点击跳转回看）</div>
+          <div id="rtAnomList" class="diag-list"><span class="sub">—</span></div>
+        </div>
+        <div class="diag-box">
+          <div class="sub">分键组推荐与手指习惯画像</div>
+          <div style="max-height:142px;overflow-y:auto">
+            <table class="ks-tbl">
+              <thead><tr><th>键组</th><th>包含键</th><th>建议触发/RT/死区</th><th>搭键P95 / 手抖P95</th></tr></thead>
+              <tbody id="rtGroupBody"><tr><td colspan="4" class="sub">点击“一键生成我的 RT 推荐”计算分键组参数</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div id="rtCaveats" class="rt-caveats">加载后展示硬件实测置信度说明…</div>
+    </div>
   </div>
+<div id="wbCalModal" class="cal-mask">
+  <div class="cal-card">
+    <div class="row" style="justify-content:space-between"><b style="font-size:15px;color:#f8fafc">30 秒 RT 校准录制向导</b><span id="wbCalTimer" class="num" style="font-size:14px;color:#38bdf8">30s</span></div>
+    <div id="wbCalStep" class="sub" style="font-size:13px;color:#bae6fd;font-weight:600">准备就绪：将采集搭键底噪、手抖与急停开火</div>
+    <div id="wbCalDesc" style="font-size:13px;line-height:1.6;color:#e2e8f0;background:#0d1017;border:1px solid var(--edge);border-radius:9px;padding:10px 12px">点击“开始 30 秒校准”按 3 步提示操作，结束后自动保存并生成推荐参数。</div>
+    <div class="cal-prog"><i id="wbCalBar"></i></div>
+    <div class="row" style="justify-content:flex-end">
+      <button type="button" onclick="closeWbCalModal()">关闭</button>
+      <button id="wbCalStartBtn" type="button" class="primary" onclick="startWbCal()">开始 30 秒校准</button>
+    </div>
+  </div>
+</div>
 
   <div class="card">
     <div class="row" style="justify-content:space-between">
@@ -7418,8 +8553,10 @@ function renderWaveCache() {
   const i0 = Math.max(0, lowerBound(ts, view[0]) - 1);
   const i1 = Math.min(ts.length - 1, lowerBound(ts, view[1]));
   const hasMouseLane = !!(showMouse && src.mouse && src.mouse.x && src.mouse.x.length);
-  const MOUSE_H = hasMouseLane ? (n ? 34 : (h - RULER_H - 6)) : 0;
-  const keyAreaH = h - RULER_H - 6 - MOUSE_H;
+  const showRtRail = (typeof diagTab !== 'undefined' && diagTab === 'rt' && rtSimData && rtSimData.ok && rtSimData.tracks);
+  const RT_H = showRtRail ? 32 : 0;
+  const MOUSE_H = hasMouseLane ? (n ? 34 : (h - RULER_H - 6 - RT_H)) : 0;
+  const keyAreaH = h - RULER_H - 6 - MOUSE_H - RT_H;
   const rowH = keyAreaH / Math.max(1, n);
   const trackCols = ['#38bdf8', '#34d399', '#fbbf24', '#f472b6', '#a78bfa', '#fb7185'];
   keys.forEach((k, row) => {
@@ -7444,7 +8581,7 @@ function renderWaveCache() {
   });
 
   if (hasMouseLane) {
-    const m = src.mouse, my = RULER_H + 3 + keyAreaH, mBase = h - 4, mH = Math.max(12, MOUSE_H - 12);
+    const m = src.mouse, my = RULER_H + 3 + keyAreaH, mBase = h - RT_H - 4, mH = Math.max(12, MOUSE_H - 12);
     c.strokeStyle = 'rgba(255,255,255,0.11)';
     c.lineWidth = 1;
     c.beginPath(); c.moveTo(0, my + 0.5); c.lineTo(w, my + 0.5); c.stroke();
@@ -7518,6 +8655,38 @@ function renderWaveCache() {
         c.beginPath(); c.moveTo(sx, my + 1); c.lineTo(sx - 4, my - 5); c.lineTo(sx + 4, my - 5); c.closePath(); c.fill();
       }
     }
+  }
+  if (showRtRail) {
+    const ry = h - RT_H;
+    c.fillStyle = 'rgba(13,16,23,0.92)';
+    c.fillRect(0, ry, w, RT_H);
+    c.strokeStyle = 'rgba(255,255,255,0.12)';
+    c.beginPath(); c.moveTo(0, ry + 0.5); c.lineTo(w, ry + 0.5); c.stroke();
+    c.fillStyle = 'rgba(255,255,255,0.52)';
+    c.fillText('RT', 5, ry + 11);
+    const tks = Object.keys(rtSimData.tracks);
+    tks.forEach((kn, ki) => {
+      const tr = rtSimData.tracks[kn];
+      c.fillStyle = 'rgba(148,163,184,0.38)';
+      for (const s of (tr.base_segments || [])) {
+        if (s[1] < view[0] || s[0] > view[1]) continue;
+        const sx0 = Math.max(0, xOf(s[0])), sx1 = Math.min(w, xOf(s[1]));
+        c.fillRect(sx0, ry + 4, Math.max(2, sx1 - sx0), 8);
+      }
+      c.fillStyle = trackCols[ki % trackCols.length];
+      for (const s of (tr.sim_segments || [])) {
+        if (s[1] < view[0] || s[0] > view[1]) continue;
+        const sx0 = Math.max(0, xOf(s[0])), sx1 = Math.min(w, xOf(s[1]));
+        c.fillRect(sx0, ry + 16, Math.max(2, sx1 - sx0), 10);
+      }
+      c.fillStyle = '#f43f5e';
+      for (const an of (tr.anomalies || [])) {
+        if (an.t < view[0] || an.t > view[1]) continue;
+        const ax = xOf(an.t);
+        c.fillRect(ax - 1, ry + 2, 2, RT_H - 4);
+        c.beginPath(); c.moveTo(ax, ry + 1); c.lineTo(ax - 4, ry + 8); c.lineTo(ax + 4, ry + 8); c.closePath(); c.fill();
+      }
+    });
   }
 }
 
@@ -8169,6 +9338,8 @@ function load(stamp) {
   if (playing) togglePlay();
   detailData = null;
   playData = null;
+  rtSimData = null;
+  rtRecData = null;
   lodReqId++;
   playLodReqId++;
   playLodInflight = false;
@@ -8244,6 +9415,88 @@ function selectHighlight(t0, t1) {
   renderPreviewAt(a);
 }
 
+let diagTab = 'diag', rtSimData = null, rtRecData = null, rtSimTimer = null, wbCalIv = null;
+
+function switchDiagTab(tab) {
+  diagTab = (tab === 'rt') ? 'rt' : 'diag';
+  const db = document.getElementById('diagTabBtn'), rb = document.getElementById('rtTabBtn');
+  const dp = document.getElementById('diagPanel'), rp = document.getElementById('rtPanel');
+  const dc = document.getElementById('diagControls');
+  if (db) db.classList.toggle('on', diagTab === 'diag');
+  if (rb) rb.classList.toggle('on', diagTab === 'rt');
+  if (dp) dp.style.display = diagTab === 'diag' ? '' : 'none';
+  if (rp) rp.style.display = diagTab === 'rt' ? '' : 'none';
+  if (dc) dc.style.display = diagTab === 'diag' ? '' : 'none';
+  if (diagTab === 'rt' && !rtSimData && currentStamp) runRtSim();
+  draw(true);
+}
+
+function readRtCfg() {
+  const f = (id, d) => { const el = document.getElementById(id); const v = el ? parseFloat(el.value) : NaN; return isNaN(v) ? d : v; };
+  const c = document.getElementById('rtCont');
+  return {
+    act_mm: f('rtAct', 0.4), rt_up: f('rtUp', 0.2), rt_down: f('rtDown', 0.2),
+    top_dz: f('rtTopDz', 0.1), bottom_dz: f('rtBotDz', 0.1), continuous: !!(c && c.checked)
+  };
+}
+
+function syncRtLabels() {
+  const c = readRtCfg();
+  [['rtActV', c.act_mm], ['rtUpV', c.rt_up], ['rtDownV', c.rt_down], ['rtTopDzV', c.top_dz], ['rtBotDzV', c.bottom_dz]]
+    .forEach(([id, v]) => { const el = document.getElementById(id); if (el) el.textContent = v.toFixed(2); });
+  const cont = document.getElementById('rtCont');
+  if (cont && cont.parentNode) cont.parentNode.classList.toggle('on', cont.checked);
+}
+
+function applyRtCfg(cfg) {
+  if (!cfg) return;
+  const setV = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = String(v); };
+  setV('rtAct', cfg.act_mm); setV('rtUp', cfg.rt_up); setV('rtDown', cfg.rt_down);
+  setV('rtTopDz', cfg.top_dz); setV('rtBotDz', cfg.bottom_dz);
+  const cont = document.getElementById('rtCont');
+  if (cont && cfg.continuous != null) cont.checked = !!cfg.continuous;
+  syncRtLabels();
+  runRtSim();
+}
+
+function setRtPreset(act, up, dn, topDz, botDz, cont) {
+  applyRtCfg({ act_mm: act, rt_up: up, rt_down: dn, top_dz: topDz, bottom_dz: botDz, continuous: cont });
+}
+
+function onRtSlider() {
+  syncRtLabels();
+  clearTimeout(rtSimTimer);
+  rtSimTimer = setTimeout(runRtSim, 120);
+}
+
+function rtWindow() {
+  const box = document.getElementById('rtSelOnly');
+  if (!box || !box.checked || !(sel[1] > sel[0])) return { t0: null, t1: null };
+  return { t0: sel[0], t1: sel[1] };
+}
+
+function runRtSim() {
+  if (!currentStamp) return;
+  syncRtLabels();
+  const win = rtWindow();
+  const payload = {
+    stamp: currentStamp,
+    keys: ['W', 'A', 'S', 'D'],
+    pair: ['A', 'D'],
+    cfg: readRtCfg(),
+    t0: win.t0,
+    t1: win.t1
+  };
+  fetch('/wb/rt_sim', {
+    method: 'POST', headers: { 'X-Depth-Token': window.__token || '' },
+    body: JSON.stringify(payload)
+  }).then(r => r.json()).then(j => {
+    rtSimData = j;
+    renderRtSim();
+    draw(true);
+  }).catch(() => {});
+}
+
 function jumpToMoment(t) {
   if (!data || !data.ok) return;
   if (playing) togglePlay();
@@ -8267,6 +9520,7 @@ function loadAnalysis() {
     analysis = j;
     renderAnalysis();
     draw(true);
+    if (diagTab === 'rt') runRtSim();
   }).catch(() => { analysis = null; renderAnalysis(); });
 }
 
@@ -8335,6 +9589,154 @@ function renderAnalysis() {
       ? ks.slice(0, 12).map(x => '<tr><td><b>' + disp(norm(x.key)) + '</b></td><td class="num">' + x.presses + '</td><td class="num">' + x.avg_mm.toFixed(2) + '</td><td class="num">' + x.peak_mean.toFixed(2) + '±' + x.peak_std.toFixed(2) + '</td><td class="num">' + x.trig_mean.toFixed(2) + '±' + x.trig_std.toFixed(2) + '</td></tr>').join('')
       : '<tr><td colspan="5" class="sub">无键盘采样</td></tr>';
   }
+}
+
+function _setDelta(id, val, unit, goodPos) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  if (val == null || Math.abs(val) < 0.05) { el.textContent = ''; el.className = 'rt-delta'; return; }
+  el.textContent = (val > 0 ? '+' : '') + val.toFixed(1) + unit;
+  const isGood = goodPos ? (val > 0) : (val < 0);
+  el.className = 'rt-delta ' + (isGood ? 'good' : 'bad');
+}
+
+function renderRtSim() {
+  const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  if (!rtSimData || !rtSimData.ok) {
+    setTxt('rtKpiClean', '—'); setTxt('rtKpiOv', '—'); setTxt('rtKpiStill', '—'); setTxt('rtKpiRisk', '—');
+    return;
+  }
+  const s = rtSimData.summary.sim, b = rtSimData.summary.base, d = rtSimData.summary.delta;
+  setTxt('rtKpiClean', s.strafe_count ? (s.clean_pct.toFixed(1) + '%') : '—');
+  _setDelta('rtKpiCleanD', s.strafe_count ? d.clean_pct : null, '%', true);
+  setTxt('rtKpiCleanS', '基准 ' + (b.strafe_count ? (b.clean_pct.toFixed(1) + '%') : '—') + ' · 共 ' + s.strafe_count + ' 次急停');
+  setTxt('rtKpiOv', s.avg_overlap_ms.toFixed(1) + ' ms');
+  _setDelta('rtKpiOvD', s.strafe_count ? d.avg_overlap_ms : null, 'ms', false);
+  setTxt('rtKpiOvS', '提前松手 ' + (d.avg_release_lead_ms >= 0 ? '+' : '') + d.avg_release_lead_ms.toFixed(1) + ' ms');
+  setTxt('rtKpiStill', s.shots ? (s.still_pct.toFixed(1) + '%') : '—');
+  _setDelta('rtKpiStillD', s.shots ? d.still_pct : null, '%', true);
+  setTxt('rtKpiStillS', s.shots ? ('基准 ' + b.still_pct.toFixed(1) + '% · ' + s.shots + ' 枪') : '需含鼠标左键录制');
+  const risk = (s.hold_drops || 0) + (s.chatter || 0);
+  const rkEl = document.getElementById('rtKpiRisk');
+  if (rkEl) { rkEl.textContent = risk + ' 次'; rkEl.style.color = risk > 0 ? '#fda4af' : '#6ee7b7'; }
+  setTxt('rtKpiRiskS', '断触 ' + (s.hold_drops || 0) + ' · 毛刺 ' + (s.chatter || 0));
+  const anoms = [];
+  for (const kn in (rtSimData.tracks || {})) {
+    for (const a of (rtSimData.tracks[kn].anomalies || [])) anoms.push(Object.assign({ key: kn }, a));
+  }
+  anoms.sort((x, y) => x.t - y.t);
+  const aEl = document.getElementById('rtAnomList');
+  if (aEl) {
+    aEl.innerHTML = anoms.length
+      ? anoms.slice(0, 30).map(a => '<div class="diag-item" onclick="jumpToMoment(' + Math.max(0, a.t - 0.5) + ')"><span><b class="num">' + fmt(a.t) + 's</b> ' + disp(norm(a.key)) + ' · ' + (a.kind === 'hold_drop' ? '按住断触' : '搭键误触') + '</span><span class="tag-bad num">' + (a.kind === 'hold_drop' ? ('最低 ' + a.min_depth + 'mm') : (a.dur_ms + 'ms')) + '</span></div>').join('')
+      : '<span class="tag-ok" style="font-size:12px">当前参数零误触 / 零意外断触 ✓</span>';
+  }
+  const cav = document.getElementById('rtCaveats');
+  if (cav && rtSimData.caveats) cav.innerHTML = rtSimData.caveats.map(x => '• ' + x).join('<br>');
+}
+
+function runRtRecommend() {
+  if (!currentStamp) return;
+  const btn = document.getElementById('rtRecBtn');
+  if (btn) btn.textContent = '扫描 30 组参数中…';
+  const win = rtWindow();
+  fetch('/wb/rt_recommend', {
+    method: 'POST', headers: { 'X-Depth-Token': window.__token || '' },
+    body: JSON.stringify({ stamp: currentStamp, t0: win.t0, t1: win.t1 })
+  }).then(r => r.json()).then(j => {
+    if (btn) btn.textContent = '一键生成我的 RT 推荐';
+    rtRecData = j;
+    renderRtRecommend();
+    if (j && j.ok && j.tiers && j.tiers.balanced) applyRtCfg(j.tiers.balanced.cfg);
+  }).catch(() => { if (btn) btn.textContent = '一键生成我的 RT 推荐'; });
+}
+
+function renderRtRecommend() {
+  const box = document.getElementById('rtTierCards'), gb = document.getElementById('rtGroupBody');
+  if (!rtRecData || !rtRecData.ok) return;
+  window.__rtTiers = rtRecData.tiers || {};
+  if (box) {
+    const order = [['safe', ''], ['balanced', ' bal'], ['pro', '']];
+    box.innerHTML = order.map(([k, cls]) => {
+      const t = (rtRecData.tiers || {})[k];
+      if (!t) return '';
+      const c = t.cfg, sm = t.summary || {};
+      return '<div class="rt-tier' + cls + '"><div class="row" style="justify-content:space-between"><b>' + t.label + '</b><span class="num" style="color:#7dd3fc">' + c.act_mm + ' / ' + c.rt_up + 'mm</span></div>' +
+        '<div class="sub">' + t.reason + (t.warning ? ('<br><span style="color:#fda4af">' + t.warning + '</span>') : '') + '</div>' +
+        '<div class="num" style="font-size:12px">干净急停 ' + (sm.clean_pct || 0).toFixed(1) + '% · 提前松手 +' + (sm.avg_release_lead_ms || 0).toFixed(1) + 'ms · 风险 ' + ((sm.hold_drops || 0) + (sm.chatter || 0)) + '</div>' +
+        '<button type="button" class="' + (k === 'balanced' ? 'primary' : '') + '" onclick="applyRtCfg(window.__rtTiers[\'' + k + '\'].cfg)">载入沙盒验证</button></div>';
+    }).join('');
+  }
+  if (gb) {
+    const gNames = [['ad', 'A/D 急停'], ['ws', 'W/S 移动'], ['util', '功能键']];
+    gb.innerHTML = gNames.map(([gk, gl]) => {
+      const g = (rtRecData.groups || {})[gk];
+      if (!g || !g.recommended) return '<tr><td>' + gl + '</td><td colspan="3" class="sub">无有效按键</td></tr>';
+      const c = g.recommended;
+      const ps = Object.values(g.profile || {});
+      const r95 = Math.max(0, ...ps.map(x => x.resting_p95 || 0)).toFixed(2);
+      const j95 = Math.max(0, ...ps.map(x => x.hold_jitter_p95 || 0)).toFixed(2);
+      return '<tr><td><b>' + gl + '</b></td><td class="num">' + (g.keys || []).join(' ') + '</td><td class="num">' + c.act_mm + ' / ' + c.rt_up + ' / dz ' + c.top_dz + '</td><td class="num">' + r95 + ' / ' + j95 + ' mm</td></tr>';
+    }).join('');
+  }
+  const cav = document.getElementById('rtCaveats');
+  if (cav && rtRecData.caveats) cav.innerHTML = rtRecData.caveats.map(x => '• ' + x).join('<br>');
+}
+
+function copyRtSummary() {
+  const c = readRtCfg();
+  const lines = ['【ROG Falchion Ace 75 HE RT 建议参数】', '沙盒当前：触发 ' + c.act_mm + 'mm | 松手断触 ' + c.rt_up + 'mm | 再触 ' + c.rt_down + 'mm | 顶死区 ' + c.top_dz + 'mm | 底死区 ' + c.bottom_dz + 'mm | 连续RT=' + (c.continuous ? '开' : '关')];
+  if (rtRecData && rtRecData.ok && rtRecData.groups) {
+    for (const [gk, gl] of [['ad', 'A/D急停'], ['ws', 'W/S移动'], ['util', 'Shift/Ctrl/Space']]) {
+      const g = rtRecData.groups[gk];
+      if (g && g.recommended) { const gc = g.recommended; lines.push(gl + ': 触发 ' + gc.act_mm + 'mm, RT ' + gc.rt_up + 'mm, 顶死区 ' + gc.top_dz + 'mm'); }
+    }
+  }
+  const txt = lines.join('\n');
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).catch(() => {});
+  const b = document.getElementById('rtCopyBtn');
+  if (b) { b.textContent = '已复制 ✓'; setTimeout(() => { b.textContent = '复制参数摘要'; }, 1600); }
+}
+
+function openWbCalModal() { const m = document.getElementById('wbCalModal'); if (m) m.classList.add('on'); }
+function closeWbCalModal() {
+  if (wbCalIv) { clearInterval(wbCalIv); wbCalIv = null; fetch('/rec/stop', { method: 'POST', headers: { 'X-Depth-Token': window.__token || '' } }).catch(() => {}); }
+  const m = document.getElementById('wbCalModal'); if (m) m.classList.remove('on');
+  const b = document.getElementById('wbCalStartBtn'); if (b) { b.disabled = false; b.textContent = '开始 30 秒校准'; }
+}
+function startWbCal() {
+  const b = document.getElementById('wbCalStartBtn'); if (b) { b.disabled = true; b.textContent = '录制中…'; }
+  fetch('/rec/start', { method: 'POST', headers: { 'X-Depth-Token': window.__token || '' } }).then(() => {
+    const t0 = Date.now();
+    if (wbCalIv) clearInterval(wbCalIv);
+    const tick = () => {
+      const el = (Date.now() - t0) / 1000;
+      document.getElementById('wbCalTimer').textContent = Math.max(0, Math.ceil(30 - el)) + 's';
+      document.getElementById('wbCalBar').style.width = Math.min(100, el / 30 * 100).toFixed(1) + '%';
+      const [st, dc] = el < 5 ? ['Step 1/3 · 0–5s 静息搭键测底噪', '自然放手在 WASD 上放松，勿用力按下。'] : (el < 15 ? ['Step 2/3 · 5–15s 稳态按住测手抖', '分别按住 A、D、W 各约 3 秒到底。'] : ['Step 3/3 · 15–30s 实战急停开火', '做 10–15 次 A/D 急停并点左键开火！']);
+      document.getElementById('wbCalStep').textContent = st;
+      document.getElementById('wbCalDesc').textContent = dc;
+      if (el >= 30) {
+        clearInterval(wbCalIv); wbCalIv = null;
+        fetch('/rec/stop', { method: 'POST', headers: { 'X-Depth-Token': window.__token || '' } }).then(() => {
+          closeWbCalModal();
+          // pick the recording that was just saved (newest) before auto-recommending
+          fetch('/wb/list').then(r => r.json()).then(j => {
+            const items = (j && j.items) || [];
+            if (items.length) currentStamp = items[0].stamp;
+            loadList(currentStamp);
+            switchDiagTab('rt');
+            setTimeout(runRtRecommend, 800);
+          }).catch(() => {
+            loadList();
+            switchDiagTab('rt');
+            setTimeout(runRtRecommend, 800);
+          });
+        });
+      }
+    };
+    tick(); wbCalIv = setInterval(tick, 200);
+  });
 }
 
 function _rrect(c, x, y, w, h, r) {
@@ -8834,11 +10236,14 @@ if (window.ResizeObserver) {
 initHudDrag();
 bindVideoEvents();
 buildPreviewKb();
-loadList(currentStamp);
-fetch('/wb/video/info').then(r => r.json()).then(j => {
-  if (j && j.stage) stageCfg = j.stage;
-}).catch(() => {});
-fit();
+  loadList(currentStamp);
+  const _uqp = new URLSearchParams(location.search);
+  if (_uqp.get('tab') === 'rt') switchDiagTab('rt');
+  if (_uqp.get('auto_rec') === '1') setTimeout(() => { if (!rtRecData) runRtRecommend(); }, 600);
+  fetch('/wb/video/info').then(r => r.json()).then(j => {
+    if (j && j.stage) stageCfg = j.stage;
+  }).catch(() => {});
+  fit();
 </script></body></html>"""
             .replace("__LAYOUT__", json.dumps(_layout_dicts(), ensure_ascii=False))
             .replace("__THEME_JS__", COMMON_THEME_JS))

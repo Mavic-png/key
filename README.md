@@ -2,7 +2,8 @@
 
 Read the **real per-key travel depth** of a magnetic (Hall effect) keyboard —
 0.00 to 3.50 mm in 0.01 mm steps at ~100 Hz — and turn it into measurements,
-a live overlay, or a transparent video for video editing.
+a live overlay, a transparent video for video editing, or a virtual Rapid
+Trigger comparison of your own recordings.
 
 ![overlay preview](docs/preview.png)
 
@@ -14,7 +15,7 @@ Windows · Python 3.8+ · no driver, no injection, no keyboard hook.
 |---|---|
 | `hid-probe.py` | explore the vendor HID collection, dump descriptors, capture raw reports |
 | `depth-probe.py` | CLI measurement: identify keys, actuation / reset point, rapid trigger, export CSV |
-| `depth-live.py` | live monitor (local web UI + SSE), global hotkeys, auto-save, single-file exe |
+| `depth-live.py` | live monitor (local web UI + SSE), workbench with RT simulator, global hotkeys, auto-save, single-file exe |
 | `depth-gui.py` | legacy Tk window (superseded by `depth-live.py`) |
 | `kb-viz.py` | depth CSV -> interactive keyboard animation (HTML) |
 | `kb-frames.py` | depth CSV -> transparent video (ProRes 4444 + alpha) or PNG sequence |
@@ -46,7 +47,7 @@ python compose.py game.mp4 kb-frames-out.mov -o final.mp4 --offset 0
 The process exits on its own when nobody is looking: close the page and after
 90 seconds idle (no page, not recording) it shuts down. `--idle-exit 0` keeps it
 alive forever, `--idle-exit 30` makes it quicker. There is also a
-「退出程序」 button in the page and a `GET /quit` endpoint.
+「退出程序」 button in the page and a `POST /quit` endpoint.
 
 `depth-live.py` hotkeys (work while a game has focus, no window switching):
 
@@ -87,6 +88,33 @@ data, the monitor compares the reports against the OS key state and re-emits the
 held keys (`Engine.run_hold`). Without that, a recording shows one key at a time
 even though the live view shows several.
 
+## Rapid Trigger simulator (v1.21.0)
+
+The workbench (`/wb`) has an **RT 仿真** tab: it replays a saved recording
+through a virtual Rapid Trigger state machine, without touching the keyboard
+firmware. It reports the measured release lead against a fixed 1.2 mm
+baseline, first-shot stillness, hold-drop / resting-chatter risks, the finger
+profile behind those numbers, and a dual-track logic-level rail under the
+waveform (grey = baseline, coloured = simulated RT).
+
+* six live controls — actuation, release, re-press, top/bottom dead zone and
+  continuous RT — with a 120 ms debounce, mechanical / safe / balanced /
+  aggressive presets, and an optional **仅当前选区** switch that scopes the
+  simulation to the timeline marker range instead of the whole recording;
+* `POST /wb/rt_sim` scores one config against the baseline and returns the
+  per-key segments, anomalies, finger profile and hardware caveats;
+* `POST /wb/rt_recommend` runs a 30-point grid per key group (A/D, W/S,
+  Shift/Ctrl/Space) and returns safe / balanced / pro cards plus a
+  copyable parameter summary;
+* the **30 s RT calibration** wizard on `/` and `/wb` records three guided
+  segments (resting noise → steady hold → strafe + fire) and opens the
+  personal recommendation when the countdown ends.
+
+Threshold crossings are linearly interpolated between 100 Hz samples, so edge
+timing is sub-frame (<1 ms error). Double-key overlap stays a conservative
+lower bound: the firmware streams one key at a time and `run_hold` keeps the
+previous key pressed in the OS state.
+
 ## Performance notes
 
 `kb-frames.py` caches the static key art per worker and splits the frame range
@@ -102,7 +130,7 @@ and Premiere imports it as an image sequence with alpha intact.
 python test_pipeline.py
 ```
 
-Twenty-six headless user-workflow gate checks, including the ones static reviews asked for:
+Thirty headless user-workflow gate checks, including the ones static reviews asked for:
 
 * firmware switch-zero vs. real release (both orders)
 * hold re-emission when the mapping table is empty
@@ -139,6 +167,20 @@ Twenty-six headless user-workflow gate checks, including the ones static reviews
 * the saved manifest records per-file line counts and an integrity flag
 * long+wide are committed as one versioned directory plus an atomic
   `latest.json` manifest
+* RT state machine: fixed 1.2 mm vs. 0.4/0.2 mm release lead, sub-frame edge
+  interpolation (<1 ms), continuous vs. non-continuous re-press, bottom-dead-zone
+  hold-drop, resting chatter and finger-profile quantiles all match synthetic
+  100 Hz waveforms
+* the 30-point grid recommendation runs on a 6,000-frame recording in under
+  150 ms and `balanced`/`safe` never come out more aggressive than required
+* `/wb/rt_sim` and `/wb/rt_recommend` are POST + origin/token guarded, reject a
+  foreign `Host`, invalid JSON (400) and bodies over 1 MB (413), and still pass
+  `node --check` for both pages
+* the Win32 overlapped timeout path cancels I/O and waits for kernel
+  completion, and export output names cannot escape the exports directory
+* concurrent export starts collapse to one job, cancellation kills the whole
+  child tree, POST bodies/Range/queries are validated, and SSE uses a shared
+  snapshot with a stop-aware 4 Hz heartbeat
 
 ## Licence
 

@@ -1926,6 +1926,391 @@ def t_wb_highlight_detection():
         shutil.rmtree(rdir, ignore_errors=True)
 
 
+def t_m1_p0_stability_and_security():
+    """M1: overlapped cancel wait, ffprobe DEPTH_FFMPEG, export path guard, export race & tree kill."""
+    import shutil, tempfile, urllib.error
+    # T1.1: mock kernel32 overlapped write-timeout & read-timeout sequences
+    calls = []
+    class _FakeK32:
+        def __init__(self, mode):
+            self.mode = mode; self.ev = 100
+        def CreateEventW(self, *a):
+            self.ev += 1; return self.ev
+        def WriteFile(self, h, buf, n, ptr, ov):
+            if self.mode == "w_to":
+                ctypes.cast(ptr, ctypes.POINTER(ctypes.c_ulong)).contents.value = 0
+                return 0
+            ctypes.cast(ptr, ctypes.POINTER(ctypes.c_ulong)).contents.value = n
+            return 1
+        def ReadFile(self, h, buf, n, ptr, ov):
+            return 0
+        def WaitForSingleObject(self, ev, ms):
+            return 258  # WAIT_TIMEOUT
+        def CancelIoEx(self, h, ov):
+            calls.append(("CancelIoEx", self.mode)); return 1
+        def GetOverlappedResult(self, h, ov, ptr, wait):
+            calls.append(("GetOverlappedResult", self.mode, bool(wait)))
+            ctypes.cast(ptr, ctypes.POINTER(ctypes.c_ulong)).contents.value = 0
+            return 0
+        def CloseHandle(self, h):
+            calls.append(("CloseHandle", h)); return 1
+
+    import ctypes
+    orig_k32, orig_gle = dl.kernel32, ctypes.get_last_error
+    try:
+        ctypes.get_last_error = lambda: dl.ERROR_IO_PENDING
+        dl.kernel32 = _FakeK32("w_to")
+        ok, _ = dl._hid_xfer_overlapped(1, b"abc", 65, 50)
+        assert not ok
+        assert ("CancelIoEx", "w_to") in calls and ("GetOverlappedResult", "w_to", True) in calls
+        assert calls.index(("CancelIoEx", "w_to")) < calls.index(("GetOverlappedResult", "w_to", True))
+        calls.clear()
+        dl.kernel32 = _FakeK32("r_to")
+        ok, _ = dl._hid_xfer_overlapped(1, b"abc", 65, 50)
+        assert ok
+        assert ("CancelIoEx", "r_to") in calls and ("GetOverlappedResult", "r_to", True) in calls
+    finally:
+        dl.kernel32, ctypes.get_last_error = orig_k32, orig_gle
+
+    # T1.2: find_ffmpeg_bin with DEPTH_FFMPEG pointing to ffmpeg.exe
+    tmp = tempfile.mkdtemp(prefix="m1-ff-")
+    orig_df = os.environ.get("DEPTH_FFMPEG")
+    orig_which = dl.shutil.which
+    try:
+        ff_p = os.path.join(tmp, "ffmpeg.exe")
+        fp_p = os.path.join(tmp, "ffprobe.exe")
+        open(ff_p, "wb").close()
+        open(fp_p, "wb").close()
+        os.environ["DEPTH_FFMPEG"] = ff_p
+        dl.shutil.which = lambda *a: None
+        assert dl.find_ffmpeg_bin("ffmpeg") == ff_p
+        assert dl.find_ffmpeg_bin("ffprobe") == fp_p
+        os.remove(fp_p)
+        res_fp = dl.find_ffmpeg_bin("ffprobe")
+        assert res_fp is None or os.path.basename(res_fp).lower() != "ffmpeg.exe", res_fp
+    finally:
+        dl.shutil.which = orig_which
+        if orig_df is None: os.environ.pop("DEPTH_FFMPEG", None)
+        else: os.environ["DEPTH_FFMPEG"] = orig_df
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # T1.3 + T1.4: export path traversal guard + concurrent start_export lock + _terminate_process_tree
+    dl.ENGINE = dl.Engine()
+    for bad in ("../escape.mov", "..\\escape", r"C:\temp\a.mov", "/etc/passwd"):
+        try:
+            dl._sanitize_export_name(bad, "def")
+            raise AssertionError("expected ValueError for %r" % bad)
+        except ValueError:
+            pass
+    assert dl._sanitize_export_name("合法输出-01", "def") == "合法输出-01"
+
+    srv, port = start_server()
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/wb/export" % port,
+            data=json.dumps({"out": "../escape"}).encode("utf-8"), method="POST",
+        )
+        req.add_header("X-Depth-Token", dl.ENGINE.token)
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            raise AssertionError("expected 400")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+    finally:
+        srv.shutdown()
+
+    orig_fp = dl.find_python
+    entered = []
+    def slow_fp(kb=None):
+        entered.append(1); time.sleep(0.25); return None
+    dl.find_python = slow_fp
+    results = []
+    try:
+        ts = [threading.Thread(target=lambda: results.append(dl.ENGINE.start_export({}))) for _ in range(3)]
+        for t in ts: t.start()
+        for t in ts: t.join()
+        assert len(entered) == 1 and len(results) == 3
+        assert sum(1 for ok, m in results if "已有导出任务" in m) == 2
+        assert not dl.ENGINE.export_starting
+    finally:
+        dl.find_python = orig_fp
+
+    killed = []
+    orig_tp = dl._terminate_process_tree
+    dl._terminate_process_tree = lambda p: killed.append(p)
+    try:
+        class _FakeP:
+            def poll(self): return None
+        dl.ENGINE.export = {"running": True, "proc": _FakeP(), "pct": 10, "msg": "x", "out": "", "t0": 0, "eta": 0, "error": ""}
+        assert dl.ENGINE.cancel_export() and len(killed) == 1 and not dl.ENGINE.export["running"]
+    finally:
+        dl._terminate_process_tree = orig_tp
+
+
+def t_m2_p1_http_sse_and_audio_hardening():
+    """M2: POST limits (400/413), Range 416, query/CD checks, /reset rec_names, SSE cache/stop, audio bandpass."""
+    import math, shutil, socket, struct, subprocess, tempfile, urllib.error, wave
+    dl.ENGINE = dl.Engine()
+    with open(os.path.join(HERE, "depth-live.py"), "r", encoding="utf-8") as f:
+        src_txt = f.read()
+    assert r"F:\录屏" not in src_txt, "hardcoded F:\\录屏 still present"
+
+    # SSE cache reuse & stop_evt wakeup
+    dl.ENGINE.rec_names = {31: "A"}
+    sig1, b1, nc1, nm1 = dl.ENGINE.get_sse_payload(0, 0)
+    sig2, b2, nc2, nm2 = dl.ENGINE.get_sse_payload(0, 0)
+    assert b1 is b2 and sig1 == sig2
+
+    srv, port = start_server()
+    try:
+        # 400 / 413 Content-Length tests via raw socket
+        for hdr_val, expect in (("abc", b"400"), ("-5", b"400"), ("2000000", b"413")):
+            sk = socket.create_connection(("127.0.0.1", port), timeout=3)
+            sk.sendall(("POST /settings HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: %s\r\nConnection: close\r\n\r\n" % (port, hdr_val)).encode("ascii"))
+            resp = sk.recv(256)
+            sk.close()
+            assert expect in resp.splitlines()[0], (hdr_val, resp[:80])
+
+        for bad_url, expect in (("/wb/series?step=bad", 400), ("/wb/viz?start=bad", 400),
+                                ("/export/evil", 400), ("/wb/viz?stamp=a%0db", 400)):
+            try:
+                fetch(port, bad_url)
+                raise AssertionError("expected HTTP %d for %s" % (expect, bad_url))
+            except urllib.error.HTTPError as exc:
+                assert exc.code == expect, (bad_url, exc.code)
+
+        # /reset clears rec_names
+        rreq = urllib.request.Request("http://127.0.0.1:%d/reset" % port, data=b"", method="POST")
+        rreq.add_header("X-Depth-Token", dl.ENGINE.token)
+        urllib.request.urlopen(rreq, timeout=3).read()
+        assert dl.ENGINE.rec_names == {}
+
+        # Invalid Range -> 416
+        tmp = tempfile.mkdtemp(prefix="m2-aud-")
+        stamp = "20261129-060000-m2"
+        rdir = os.path.join(dl.recordings_dir(), stamp)
+        os.makedirs(rdir)
+        try:
+            ff = dl.find_ffmpeg_bin("ffmpeg")
+            vid_p = os.path.join(tmp, "g_2026.11.29 - 06.00.00.mp4")
+            wav_p = os.path.join(tmp, "a.wav")
+            with wave.open(wav_p, "wb") as wf:
+                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(8000)
+                pcm = bytearray()
+                for si in range(8000 * 3):
+                    t = si / 8000.0
+                    hum = 5000.0 * math.sin(2.0 * math.pi * 60.0 * t)
+                    shot = 22000.0 * math.sin(2.0 * math.pi * 1500.0 * t) if (0.70 <= t <= 0.78 or 1.60 <= t <= 1.68) else 0.0
+                    pcm += struct.pack("<h", max(-32767, min(32767, int(hum + shot))))
+                wf.writeframes(pcm)
+            subprocess.check_call([
+                ff, "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=3.0",
+                "-i", wav_p, "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", "-y", vid_p
+            ])
+            with io.open(os.path.join(rdir, "wide.csv"), "w", encoding="utf-8") as f:
+                f.write("# tool=depth-live\nt_s,wall,W\n0.000,2026-11-29T06:00:00,0.00\n5.000,2026-11-29T06:00:05,0.00\n")
+            with io.open(os.path.join(rdir, "mouse.csv"), "w", encoding="utf-8") as f:
+                f.write("# tool=depth-live  mouse_span=14800\nt_s,dx,dy,btn,wheel\n2.900000,0,0,1,0\n2.960000,0,0,0,0\n3.800000,0,0,1,0\n3.860000,0,0,0,0\n")
+            dl.ENGINE.wb_video_load(vid_p, stamp)
+            sreq = urllib.request.Request("http://127.0.0.1:%d/wb/video/stream" % port)
+            sreq.add_header("Range", "bytes=abc-def")
+            try:
+                urllib.request.urlopen(sreq, timeout=3)
+                raise AssertionError("expected 416")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 416
+            ar = dl.ENGINE.wb_video_fine_align(stamp=stamp, video_t=1.2, coarse_offset=2.0, search_s=1.0, bandpass=True)
+            assert ar["ok"] and abs(ar["offset"] - 2.20) <= 0.10, ar
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.rmtree(rdir, ignore_errors=True)
+
+        # SSE exits quickly when stop_evt is set
+        st_resp = urllib.request.urlopen("http://127.0.0.1:%d/events" % port, timeout=3)
+        st_resp.readline()
+        t_set = time.perf_counter()
+        dl.ENGINE.stop_evt.set()
+        rem = st_resp.read(4096)
+        st_resp.close()
+        assert time.perf_counter() - t_set < 1.0, rem
+    finally:
+        dl.ENGINE.stop_evt.clear()
+        srv.shutdown()
+
+
+def t_m3_rt_sim_kernel_and_recommend():
+    """M3: RT state machine, sub-frame edges, continuous vs non-continuous, hold-drop, chatter, profile, 30-grid <150ms."""
+    import shutil, tempfile
+    # 1. Fixed (1.2mm) vs RT (0.4/0.2) slow release + sub-frame interpolation accuracy < 1ms
+    ts = [i * 0.01 for i in range(100)]
+    depths = [0.0] * 100
+    for i in range(10, 20):
+        depths[i] = 3.5 * (i - 9) / 10.0
+    for i in range(20, 40):
+        depths[i] = 3.5
+    for i in range(40, 75):
+        depths[i] = max(0.0, 3.5 * (1.0 - (i - 39) / 35.0))
+    sim_base = dl._rt_simulate_key(ts, depths, dl.DEFAULT_BASELINE_CFG)
+    sim_rt = dl._rt_simulate_key(ts, depths, dl.DEFAULT_RT_CFG)
+    b_t1 = sim_base["segments"][0]["t1"]
+    r_t1 = sim_rt["segments"][0]["t1"]
+    assert r_t1 < b_t1 - 0.10, (r_t1, b_t1)
+    # Exact threshold crossing verification: slope = -3.5 / 0.35 = -10.0 mm/s from t=0.39 (3.5mm)
+    # Fixed release at 1.20mm -> t = 0.39 + (3.5 - 1.20) / 10.0 = 0.6200s
+    assert abs(b_t1 - 0.6200) <= 0.001, "subframe interp off: %r" % b_t1
+
+    # 2. Continuous RT vs Non-continuous RT when re-pressing above act_mm without hitting top_dz
+    ts2 = [i * 0.01 for i in range(40)]
+    d2 = [0.0]*3 + [1.5, 2.0, 2.5, 2.5, 2.1, 1.8, 1.8, 2.2, 2.5, 2.5] + [0.0]*27
+    s_cont = dl._rt_simulate_key(ts2, d2, {"act_mm": 1.2, "rt_up": 0.25, "rt_down": 0.25, "top_dz": 0.1, "bottom_dz": 0.0, "continuous": True})
+    s_nonc = dl._rt_simulate_key(ts2, d2, {"act_mm": 1.2, "rt_up": 0.25, "rt_down": 0.25, "top_dz": 0.1, "bottom_dz": 0.0, "continuous": False})
+    assert len(s_cont["segments"]) == 2 and len(s_nonc["segments"]) == 2
+    # Also test dip below act_mm (1.2 -> 0.8 -> 1.1 -> 0.0): continuous retriggers at 0.8+0.25=1.05, non-continuous stays off!
+    d2b = [0.0]*2 + [1.8, 1.8, 1.4, 0.8, 0.8, 1.10, 1.10, 0.0] + [0.0]*30
+    sc2 = dl._rt_simulate_key(ts2, d2b, {"act_mm": 1.2, "rt_up": 0.25, "rt_down": 0.25, "top_dz": 0.1, "bottom_dz": 0.0, "continuous": True})
+    sn2 = dl._rt_simulate_key(ts2, d2b, {"act_mm": 1.2, "rt_up": 0.25, "rt_down": 0.25, "top_dz": 0.1, "bottom_dz": 0.0, "continuous": False})
+    assert len(sc2["segments"]) == 2 and len(sn2["segments"]) == 1, (len(sc2["segments"]), len(sn2["segments"]))
+
+    # 3. Bottom deadzone & Hold Drop (3.50 -> 3.32 -> 3.50 jitter for 30ms)
+    ts3 = [i * 0.01 for i in range(40)]
+    d3 = [0.0, 2.0] + [3.50]*12 + [3.32, 3.32, 3.32] + [3.50]*12 + [0.0]*11
+    sh_drop = dl._rt_simulate_key(ts3, d3, {"act_mm": 0.4, "rt_up": 0.10, "rt_down": 0.10, "top_dz": 0.1, "bottom_dz": 0.0})
+    sh_safe1 = dl._rt_simulate_key(ts3, d3, {"act_mm": 0.4, "rt_up": 0.25, "rt_down": 0.25, "top_dz": 0.1, "bottom_dz": 0.0})
+    sh_safe2 = dl._rt_simulate_key(ts3, d3, {"act_mm": 0.4, "rt_up": 0.10, "rt_down": 0.10, "top_dz": 0.1, "bottom_dz": 0.20})
+    assert len(sh_drop["hold_drops"]) == 1, sh_drop
+    assert len(sh_safe1["hold_drops"]) == 0 and len(sh_safe2["hold_drops"]) == 0
+
+    # 4. Resting chatter (0.0 -> 0.25 -> 0.0 for 20ms)
+    d4 = [0.0]*5 + [0.25, 0.25] + [0.0]*10
+    ts4 = [i * 0.01 for i in range(len(d4))]
+    sc_bad = dl._rt_simulate_key(ts4, d4, {"act_mm": 0.20, "rt_up": 0.15, "top_dz": 0.05})
+    sc_ok = dl._rt_simulate_key(ts4, d4, {"act_mm": 0.40, "rt_up": 0.15, "top_dz": 0.05})
+    assert len(sc_bad["chatter"]) == 1 and len(sc_ok["chatter"]) == 0
+
+    # 5. Finger profile quantiles
+    d5 = [0.16]*20 + [0.0]*5 + [3.40]*5 + [3.40, 3.22, 3.40]*6 + [0.0]*5
+    ts5 = [i * 0.01 for i in range(len(d5))]
+    prof = dl._rt_finger_profile(ts5, d5)
+    assert abs(prof["resting_p95"] - 0.16) <= 0.02, prof
+    assert abs(prof["hold_jitter_p95"] - 0.18) <= 0.02, prof
+    assert prof["peak_p50"] >= 3.30, prof
+
+    # 6. Recommend engine with jitter (0.18mm) + chatter (0.22mm) + 6,000-frame benchmark (<150ms)
+    dl.ENGINE = dl.Engine()
+    stamp = "20261129-061000-rt3"
+    rdir = os.path.join(dl.recordings_dir(), stamp)
+    os.makedirs(rdir)
+    try:
+        with io.open(os.path.join(rdir, "wide.csv"), "w", encoding="utf-8") as f:
+            f.write("# tool=depth-live  schema_version=2  wide matrix 100 Hz\n")
+            f.write("t_s,wall,A,D,W\n")
+            for i in range(6000):
+                t = i * 0.01
+                cyc = i % 100
+                a = 0.22 if cyc in (2, 3) else (3.40 if 10 <= cyc <= 40 else 0.0)
+                if 20 <= cyc <= 25:
+                    a = 3.22  # 0.18mm hold jitter
+                d = 3.40 if 48 <= cyc <= 78 else 0.0
+                if 58 <= cyc <= 63:
+                    d = 3.22
+                f.write("%.3f,2026-11-29T06:10:00.000,%.2f,%.2f,0.00\n" % (t, a, d))
+        with io.open(os.path.join(rdir, "mouse.csv"), "w", encoding="utf-8") as f:
+            f.write("# tool=depth-live  mouse_span=14800\n")
+            f.write("t_s,dx,dy,btn,wheel\n")
+            for sec in range(0, 60, 2):
+                f.write("%.6f,0,0,1,0\n%.6f,0,0,0,0\n" % (sec + 0.45, sec + 0.50))
+        t0_b = time.perf_counter()
+        rec, code = dl.ENGINE.wb_rt_recommend({"stamp": stamp})
+        dt_ms = (time.perf_counter() - t0_b) * 1000.0
+        assert code == 200 and rec["ok"], rec
+        bal = rec["tiers"]["balanced"]["cfg"]
+        saf = rec["tiers"]["safe"]["cfg"]
+        assert bal["act_mm"] >= 0.40 and bal["rt_up"] >= 0.20, bal
+        assert saf["act_mm"] >= bal["act_mm"] and saf["rt_up"] >= bal["rt_up"], (saf, bal)
+        assert rec.get("caveats") and len(rec["caveats"]) >= 2
+        assert dt_ms < 150.0, "6000-frame recommend too slow: %.1f ms" % dt_ms
+    finally:
+        shutil.rmtree(rdir, ignore_errors=True)
+
+
+def t_m4_m5_rt_api_and_ui_contract():
+    """M4+M5: /wb/rt_sim & /wb/rt_recommend endpoints, auth/405/400 guards, & /, /wb UI/JS checks."""
+    import re, shutil, subprocess, tempfile, urllib.error
+    from collections import Counter
+    dl.ENGINE = dl.Engine()
+    stamp = "20261129-063000-rtui"
+    rdir = os.path.join(dl.recordings_dir(), stamp)
+    os.makedirs(rdir)
+    try:
+        with io.open(os.path.join(rdir, "wide.csv"), "w", encoding="utf-8") as f:
+            f.write("# tool=depth-live  schema_version=2  wide matrix 100 Hz\nt_s,wall,A,D,W,Shift\n")
+            for i in range(600):
+                t = i * 0.01
+                a = 3.4 if (50 <= i <= 95 or 200 <= i <= 250) else 0.0
+                d = 3.4 if (90 <= i <= 140 or 255 <= i <= 300) else 0.0
+                f.write("%.3f,2026-11-29T06:30:00.000,%.2f,%.2f,0.00,0.00\n" % (t, a, d))
+        with io.open(os.path.join(rdir, "mouse.csv"), "w", encoding="utf-8") as f:
+            f.write("# tool=depth-live  mouse_span=14800\nt_s,dx,dy,btn,wheel\n0.970000,0,0,1,0\n1.020000,0,0,0,0\n2.520000,0,0,1,0\n2.570000,0,0,0,0\n")
+
+        srv, port = start_server()
+        try:
+            # Security guards: GET -> 405, POST without token -> 403, invalid JSON -> 400
+            for path in ("/wb/rt_sim", "/wb/rt_recommend"):
+                try:
+                    fetch(port, path)
+                    raise AssertionError("expected 405 on GET %s" % path)
+                except urllib.error.HTTPError as exc:
+                    assert exc.code == 405, (path, exc.code)
+                try:
+                    fetch(port, path, method="POST")
+                    raise AssertionError("expected 403 without token on %s" % path)
+                except urllib.error.HTTPError as exc:
+                    assert exc.code == 403, (path, exc.code)
+                bad_req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=b"{not-json", method="POST")
+                bad_req.add_header("X-Depth-Token", dl.ENGINE.token)
+                try:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                    raise AssertionError("expected 400 on bad json")
+                except urllib.error.HTTPError as exc:
+                    assert exc.code == 400
+
+            def _post(path, payload):
+                req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=json.dumps(payload).encode("utf-8"), method="POST")
+                req.add_header("X-Depth-Token", dl.ENGINE.token)
+                return json.loads(urllib.request.urlopen(req, timeout=10).read().decode("utf-8"))
+
+            sim = _post("/wb/rt_sim", {"stamp": stamp, "keys": ["A", "D", "W"], "pair": ["A", "D"], "cfg": dl.DEFAULT_RT_CFG})
+            assert sim["ok"] and "delta" in sim["summary"] and "A" in sim["tracks"] and sim.get("caveats"), sim
+            rec = _post("/wb/rt_recommend", {"stamp": stamp})
+            assert rec["ok"] and all(k in rec["tiers"] for k in ("safe", "balanced", "pro")), rec
+            assert "ad" in rec["groups"] and rec.get("caveats")
+
+            q = chr(34)
+            tmp = tempfile.mkdtemp(prefix="rt-js-")
+            try:
+                for idx_u, path in enumerate(("/", "/wb")):
+                    html_doc = fetch(port, path)[1].decode("utf-8")
+                    ids = re.findall(r'\bid=' + q + r'([^' + q + r']+)' + q, html_doc)
+                    dups = {k: v for k, v in Counter(ids).items() if v > 1}
+                    assert not dups, (path, dups)
+                    if path == "/":
+                        assert "openRtCalModal" in html_doc and "startRtCal" in html_doc
+                    else:
+                        for tok in ("runRtRecommend", "applyRtCfg", "copyRtSummary", "openWbCalModal", "rtTierCards", "rtAnomList", "rtCaveats"):
+                            assert tok in html_doc, tok
+                    for ji, js in enumerate(re.findall(r"<script>(.*?)</script>", html_doc, re.S)):
+                        jp = os.path.join(tmp, "p%d_%d.js" % (idx_u, ji))
+                        with io.open(jp, "w", encoding="utf-8") as f:
+                            f.write(js)
+                        subprocess.check_call(["node", "--check", jp])
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        finally:
+            srv.shutdown()
+    finally:
+        shutil.rmtree(rdir, ignore_errors=True)
+
+
 def main():
     print("depth monitor user-workflow gate tests")
     for name, fn in [
@@ -1951,6 +2336,8 @@ def main():
         ("workbench history switch & delete flow", t_user_workbench_history_switch_and_delete),
         ("workbench FPS diagnosis analysis", t_wb_fps_analysis),
         ("workbench combat highlight detection", t_wb_highlight_detection),
+        ("M3 RT simulator kernel + 30-grid recommend", t_m3_rt_sim_kernel_and_recommend),
+        ("M4+M5 RT APIs + sandbox UI + 30s cal", t_m4_m5_rt_api_and_ui_contract),
         ("workbench long-file LOD + offscreen cache", t_wb_long_file_lod_and_fast_meta),
         ("workbench video align + Range 206 stream", t_wb_video_align_and_range_stream),
         ("workbench Phase 2 composite & 3-track export", t_wb_phase2_video_composite_and_tracks_export),
@@ -1958,6 +2345,8 @@ def main():
         ("kb-frames mouse overlay + WebM VP9 + kb-viz", t_kb_frames_mouse_overlay_and_webm),
         ("render alpha + multiprocess match", t_render_alpha_and_multiprocess_match),
         # 6. 安全与单实例运行保护
+        ("M1 P0 stability + security guard", t_m1_p0_stability_and_security),
+        ("M2 P1 HTTP + SSE + audio hardening", t_m2_p1_http_sse_and_audio_hardening),
         ("single instance guard", t_single_instance_guard),
         ("quit protection (token + 409 on save fail)", t_quit_http_409_when_save_fails),
         ("local origin/host security guard", t_cross_origin_state_change_rejected),
