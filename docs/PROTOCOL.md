@@ -74,15 +74,15 @@ it is only useful as a global "something moved" hint.
 SetupDiGetClassDevsW(HID)  ->  SetupDiEnumDeviceInterfaces
 HidD_GetAttributes         ->  match VID/PID
 HidP_GetCaps               ->  find usage page 0xFFC0, input length 21
-CreateFileW(0, FILE_SHARE_READ|WRITE, ...)   # zero access rights
+CreateFileW(GENERIC_READ, FILE_SHARE_READ|WRITE, ...)
 ReadFile(h, buf, 21, ...)  ->  parse
 CancelIoEx                 ->  stop a blocked read
 ```
 
-Note that `CreateFileW` with zero access rights is deliberate: it avoids
-competing with the vendor software, but then `IOCTL_HID_GET_REPORT_DESCRIPTOR`
-fails with `ERROR_INVALID_FUNCTION`. The report layout above was reconstructed
-from captured traffic instead of the descriptor.
+Note that opening only with `GENERIC_READ` and `FILE_SHARE_READ | FILE_SHARE_WRITE` avoids interrupting vendor software while allowing read-only telemetry capture (earlier zero-access `0` handles fail `ReadFile` on newer Windows HID stacks). Control wake/sleep reports target the vendor control interface (`0xFF00:0x0001`):
+
+- Wake analog depth telemetry: `[0x00, 0x51, 0x61, 0x01, ...]` (`setKeyTravelNotify(true)`)
+- Disable on exit: `[0x00, 0x51, 0x61, 0x00, ...]` (`setKeyTravelNotify(false)`)
 
 No global keyboard hook is installed: `depth-live.py` polls `GetAsyncKeyState`
 every 4 ms, which anti-cheat software tolerates much better than a hook. Do not

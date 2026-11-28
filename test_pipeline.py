@@ -2,10 +2,9 @@
 """test_pipeline.py -- headless regression tests for the whole depth pipeline.
 
 No keyboard and no browser needed: synthetic samples go in, exported files and
-rendered frames come out.  Run with the venv python (needs Pillow for the frame
-test):
+rendered frames come out.  Run with Python + Pillow (plus ffmpeg & node for media/JS checks):
 
-    F:\\int\\.build\\venv\\Scripts\\python.exe test_pipeline.py
+    python test_pipeline.py
 """
 
 import csv
@@ -1752,6 +1751,181 @@ def t_wb_phase2_video_composite_and_tracks_export():
         shutil.rmtree(rdir, ignore_errors=True)
 
 
+def t_p0_press_metrics_and_frozen_recording_contract():
+    """P0 fixes: 3-phase rise/hold/fall, frozen rec_names, per-row wall, src provenance, 500Hz meta."""
+    import shutil, tempfile
+    e = dl.Engine()
+    e.mapping[31] = 0x41
+    e.keys[31] = {"vk": 0x41, "mm": 0.0, "count": 0, "speeds": []}
+    t = 100.0
+    for k in range(10):
+        e.on_depth(t, 31, 3.5 * (k + 1) / 10.0, src="hid")
+        t += 0.01
+    for k in range(200):
+        e.on_depth(t, 31, 3.49 if k % 2 else 3.50, src="hold")
+        t += 0.01
+    for k in range(10):
+        e.on_depth(t, 31, 3.5 * (1.0 - (k + 1) / 10.0), src="hid")
+        t += 0.01
+    lp = e.last_press
+    assert lp is not None
+    assert 70.0 <= lp["rise_ms"] <= 130.0, "rise_ms drifted: %r" % lp["rise_ms"]
+    assert lp["hold_ms"] >= 1800.0, "hold_ms missing: %r" % lp["hold_ms"]
+    assert 50.0 <= lp["fall_ms"] <= 150.0, "fall_ms wrong: %r" % lp["fall_ms"]
+    assert lp["speed"] >= 20.0, "speed drifted: %r" % lp["speed"]
+
+    # Frozen mapping snapshot + per-row wall + src column
+    e.start_recording()
+    base_t = 200.0
+    e.on_depth(base_t, 31, 1.2, src="hid")
+    e.on_depth(base_t + 0.05, 31, 2.5, src="hold")
+    e.on_depth(base_t + 1.25, 31, 0.0, src="release")
+    e.mapping[31] = 0x42
+    e.keys[31]["vk"] = 0x42
+    wide_p = e.stop_recording(save=True)
+    assert wide_p and os.path.isfile(wide_p)
+    rdir = os.path.dirname(wide_p)
+    try:
+        with io.open(wide_p, encoding="utf-8") as f:
+            wlines = [ln.strip() for ln in f if ln.strip()]
+        assert any("schema_version=2" in ln for ln in wlines[:3])
+        whdr = [ln for ln in wlines if not ln.startswith("#")][0]
+        assert whdr == "t_s,wall,A", "frozen header mutated after rebind: %r" % whdr
+        with io.open(os.path.join(rdir, "long.csv"), encoding="utf-8") as f:
+            llines = [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
+        assert llines[0] == "t_s,wall,key,index,mm,src", llines[0]
+        walls = [ln.split(",")[1] for ln in llines[1:]]
+        srcs = [ln.split(",")[5] for ln in llines[1:]]
+        assert len(set(walls)) >= 2 and srcs == ["hid", "hold", "release"], (walls, srcs)
+    finally:
+        shutil.rmtree(rdir, ignore_errors=True)
+
+    # Large 500 Hz file sample count should not be underestimated at 100 Hz
+    tmp = tempfile.mkdtemp(prefix="p0-500hz-")
+    try:
+        w500 = os.path.join(tmp, "wide.csv")
+        pad = ",".join(["0.00"] * 24)
+        with io.open(w500, "w", encoding="utf-8") as f:
+            f.write("# tool=depth-live  wide matrix 500 Hz  depth in mm\n")
+            f.write("t_s,wall," + ",".join("K%d" % i for i in range(24)) + "\n")
+            for i in range(4501):
+                f.write("%.3f,2026-11-29T00:00:00.000,%s\n" % (i * 0.002, pad))
+        assert os.path.getsize(w500) > 512 * 1024
+        _, dur500, n500 = e._read_wide_meta(w500)
+        assert abs(dur500 - 9.0) < 0.02 and n500 == 4501, (dur500, n500)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def t_game_auto_record_lifecycle():
+    """A2: Foreground game whitelist auto-starts, delays stop, saves cleanly, & persists."""
+    import shutil
+    dl.ENGINE = dl.Engine()
+    srv, port = start_server()
+    saved_dir = None
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/settings" % port,
+            data=json.dumps({
+                "game_auto": {
+                    "enabled": True,
+                    "games": ["VALORANT-Win64-Shipping.exe"],
+                    "start_delay": 2,
+                    "stop_delay": 5,
+                }
+            }).encode("utf-8"),
+            method="POST",
+        )
+        req.add_header("X-Depth-Token", dl.ENGINE.token)
+        res = json.loads(urllib.request.urlopen(req, timeout=5).read().decode("utf-8"))
+        assert res["ok"] and res["game_auto"]["enabled"] is True
+
+        e2 = dl.Engine()
+        assert e2.game_auto["enabled"] is True and "VALORANT-Win64-Shipping.exe" in e2.game_auto["games"]
+
+        assert dl.ENGINE.game_auto_step("explorer.exe", now=10.0) == "idle"
+        assert dl.ENGINE.game_auto_step("VALORANT-Win64-Shipping.exe", now=11.0) == "watching"
+        assert not dl.ENGINE.recording
+        assert dl.ENGINE.game_auto_step("VALORANT-Win64-Shipping.exe", now=13.5) == "started"
+        assert dl.ENGINE.recording and dl.ENGINE.game_auto_active == "VALORANT-Win64-Shipping.exe"
+
+        dl.ENGINE.mapping[31] = 0x41
+        dl.ENGINE.keys[31] = {"vk": 0x41, "mm": 0.0, "count": 0, "speeds": []}
+        dl.ENGINE.on_depth(20.0, 31, 2.5, src="hid")
+        dl.ENGINE.on_depth(20.2, 31, 0.0, src="hid")
+
+        assert dl.ENGINE.game_auto_step("explorer.exe", now=20.5) == "leaving"
+        assert dl.ENGINE.recording
+        assert dl.ENGINE.game_auto_step("explorer.exe", now=26.0) == "stopped"
+        assert not dl.ENGINE.recording and dl.ENGINE.game_auto_active == ""
+        lat = dl.ENGINE.wb_manifest()[0]
+        assert lat and lat.get("stamp")
+        saved_dir = os.path.join(dl.recordings_dir(), lat["stamp"])
+        snap = json.loads(fetch(port, "/snapshot")[1].decode("utf-8"))
+        assert snap["game_auto"]["enabled"] is True
+        idx_html = fetch(port, "/")[1].decode("utf-8")
+        assert "applyGameAuto" in idx_html and "gaEnable" in idx_html
+    finally:
+        dl.ENGINE.update_settings(game_auto={"enabled": False}, save=True)
+        srv.shutdown()
+        if saved_dir:
+            shutil.rmtree(saved_dir, ignore_errors=True)
+
+
+def t_wb_highlight_detection():
+    """A3: Detect combat highlight bursts in /wb/analysis and wire click-to-select UI."""
+    import re, shutil, subprocess, tempfile
+    dl.ENGINE = dl.Engine()
+    stamp = "20261129-050000-hl"
+    rdir = os.path.join(dl.recordings_dir(), stamp)
+    os.makedirs(rdir)
+    try:
+        with io.open(os.path.join(rdir, "wide.csv"), "w", encoding="utf-8") as f:
+            f.write("# tool=depth-live  schema_version=2  wide matrix 100 Hz\n")
+            f.write("t_s,wall,A,D,W\n")
+            for i in range(2501):
+                t = i * 0.01
+                a = d = 0.0
+                if 6.0 <= t <= 6.4 or 7.2 <= t <= 7.6 or 8.4 <= t <= 8.8:
+                    a = 3.2
+                elif 6.42 <= t <= 6.9 or 7.62 <= t <= 8.1 or 8.82 <= t <= 9.3:
+                    d = 3.2
+                elif 19.0 <= t <= 19.5 or 20.5 <= t <= 21.0:
+                    a = 3.1
+                f.write("%.3f,2026-11-29T05:00:00.000,%.2f,%.2f,0.00\n" % (t, a, d))
+        with io.open(os.path.join(rdir, "mouse.csv"), "w", encoding="utf-8") as f:
+            f.write("# tool=depth-live  mouse_span=14800\n")
+            f.write("t_s,dx,dy,btn,wheel\n")
+            for st_t in (6.41, 7.05, 7.61, 8.25, 19.8, 20.1, 21.2):
+                f.write("%.6f,120,-20,1,0\n" % st_t)
+                f.write("%.6f,0,0,0,0\n" % (st_t + 0.04))
+
+        srv, port = start_server()
+        try:
+            an = json.loads(fetch(port, "/wb/analysis?stamp=" + stamp)[1].decode("utf-8"))
+            assert an["ok"] and an.get("highlights"), an
+            hls = an["highlights"]
+            assert len(hls) >= 2, hls
+            assert hls[0]["t0"] <= 7.5 and hls[0]["t1"] >= 6.5 and hls[0]["shots"] >= 3, hls[0]
+            assert abs(hls[0]["peak_t"] - hls[1]["peak_t"]) >= 8.0, hls[:2]
+
+            wb_html = fetch(port, "/wb")[1].decode("utf-8")
+            assert "selectHighlight" in wb_html and "highlightList" in wb_html
+            js = re.findall(r"<script>(.*?)</script>", wb_html, re.S)[0]
+            tmp = tempfile.mkdtemp(prefix="hl-js-")
+            try:
+                jp = os.path.join(tmp, "wb.js")
+                with io.open(jp, "w", encoding="utf-8") as f:
+                    f.write(js)
+                subprocess.check_call(["node", "--check", jp])
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        finally:
+            srv.shutdown()
+    finally:
+        shutil.rmtree(rdir, ignore_errors=True)
+
+
 def main():
     print("depth monitor user-workflow gate tests")
     for name, fn in [
@@ -1761,11 +1935,13 @@ def main():
         ("SOCD hold + silent fallback zero", t_socd_hold_and_silent_fallback),
         ("multi-key hold writer + firmware switch-zero", t_hold_without_mapping),
         ("settings persistence + bind/unbind flow", t_user_settings_and_bind_unbind_flow),
+        ("foreground game auto-record lifecycle", t_game_auto_record_lifecycle),
         ("close browser tab auto-exits backend", t_user_close_page_auto_exits),
         # 2. 直播设备 /overlay & /overlay/mouse（自定义键、预设切换、鼠标配置、OBS/UIPI 兼容）
         ("overlay custom keys + preset switch + JS check", t_user_overlay_custom_keys_and_preset_switch),
         ("mouse overlay CEF compat + UIPI fallback", t_mouse_overlay_cef_compat_and_uipi_fallback),
         # 3. 键鼠同步录制、自动分段保存防丢、长录制内存上限与完整性
+        ("P0 press metrics + frozen recording contract", t_p0_press_metrics_and_frozen_recording_contract),
         ("synced mouse record + wb replay + legacy", t_sync_mouse_record_and_wb_replay),
         ("autosave preserves inflight events", t_autosave_preserves_inflight_events),
         ("autosave failure restores buffers", t_autosave_failure_restores_buffers),
@@ -1774,6 +1950,7 @@ def main():
         # 4. 素材工作台 /wb（历史切换删除、FPS 急停/开火诊断、长文件 LOD 与离屏缓存）
         ("workbench history switch & delete flow", t_user_workbench_history_switch_and_delete),
         ("workbench FPS diagnosis analysis", t_wb_fps_analysis),
+        ("workbench combat highlight detection", t_wb_highlight_detection),
         ("workbench long-file LOD + offscreen cache", t_wb_long_file_lod_and_fast_meta),
         ("workbench video align + Range 206 stream", t_wb_video_align_and_range_stream),
         ("workbench Phase 2 composite & 3-track export", t_wb_phase2_video_composite_and_tracks_export),

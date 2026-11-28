@@ -115,7 +115,13 @@ def find_python(kb_path=None):
 def find_ffmpeg_bin(name="ffmpeg"):
     """Locate ffmpeg or ffprobe across PATH, standard Windows installs, or next to exe."""
     exe = name if name.lower().endswith(".exe") else (name + ".exe")
-    cands = [shutil.which(name), shutil.which(exe)]
+    cands = []
+    env_ff = (os.environ.get("DEPTH_FFMPEG") or "").strip().strip('"')
+    if env_ff:
+        cands.append(env_ff)
+        cands.append(os.path.join(env_ff, exe))
+        cands.append(os.path.join(env_ff, "bin", exe))
+    cands += [shutil.which(name), shutil.which(exe)]
     here = []
     if getattr(sys, "frozen", False):
         here.append(os.path.dirname(os.path.abspath(sys.executable)))
@@ -127,7 +133,6 @@ def find_ffmpeg_bin(name="ffmpeg"):
     cands += [
         os.path.join(home, "ffmpeg", "bin", exe),
         os.path.join("C:\\", "ffmpeg", "bin", exe),
-        os.path.join("F:\\", "tools", "ffmpeg", "bin", exe),
     ]
     for p in cands:
         if p and os.path.isfile(p):
@@ -150,7 +155,7 @@ def recordings_dir():
     if h:
         return os.path.join(h, "recordings")
     return os.path.join(os.path.expanduser("~"), "Documents", "depth-recordings")
-VERSION = "1.19.0"
+VERSION = "1.20.0"
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
 FILE_SHARE_READ = 0x00000001
@@ -285,6 +290,10 @@ kernel32.GetCurrentThreadId.restype = wt.DWORD
 kernel32.OpenProcess.restype = wt.HANDLE
 kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.GetCurrentProcess.restype = wt.HANDLE
+kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+kernel32.timeBeginPeriod.argtypes = [wt.UINT]
+kernel32.timeEndPeriod.argtypes = [wt.UINT]
 advapi32.OpenProcessToken.restype = wt.BOOL
 advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
 advapi32.GetTokenInformation.restype = wt.BOOL
@@ -320,6 +329,31 @@ def is_self_elevated():
         return _token_is_elevated(kernel32.GetCurrentProcess())
     except Exception:
         return False
+
+
+def get_foreground_process_name():
+    """Read-only process basename (e.g. 'VALORANT-Win64-Shipping.exe') of foreground window."""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        pid = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        h = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            sz = wt.DWORD(512)
+            if not kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                return ""
+            return os.path.basename(buf.value or "")
+        finally:
+            kernel32.CloseHandle(h)
+    except Exception:
+        return ""
 
 
 def is_foreground_elevated():
@@ -760,6 +794,48 @@ def key_name(vk):
         return "0x%02X" % vk
 
 
+GAME_AUTO_DEFAULTS = {
+    "enabled": False,
+    "games": ["VALORANT-Win64-Shipping.exe", "cs2.exe", "r5apex.exe", "Overwatch.exe", "TslGame.exe"],
+    "start_delay": 3,
+    "stop_delay": 15,
+}
+
+
+def _sanitize_game_auto(raw, base=None):
+    b = base if isinstance(base, dict) else GAME_AUTO_DEFAULTS
+    out = {
+        "enabled": bool(b.get("enabled", False)),
+        "games": list(b.get("games", GAME_AUTO_DEFAULTS["games"])),
+        "start_delay": int(b.get("start_delay", 3)),
+        "stop_delay": int(b.get("stop_delay", 15)),
+    }
+    if not isinstance(raw, dict):
+        return out
+    if "enabled" in raw:
+        out["enabled"] = bool(raw["enabled"])
+    if "games" in raw:
+        gs = raw["games"]
+        if isinstance(gs, str):
+            gs = [p.strip() for p in gs.replace("\n", ",").replace(";", ",").split(",")]
+        if isinstance(gs, list):
+            cleaned = []
+            seen = set()
+            for g in gs:
+                s = str(g or "").strip()
+                if s and s.lower() not in seen:
+                    seen.add(s.lower())
+                    cleaned.append(s)
+            out["games"] = cleaned[:32]
+    for k, lo, hi in (("start_delay", 0, 30), ("stop_delay", 1, 120)):
+        if k in raw:
+            try:
+                out[k] = max(lo, min(hi, int(round(float(raw[k])))))
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
 WB_STAGE_DEFAULTS = {
     "kb": {"x": 0.03, "y": 0.66, "scale": 0.85, "alpha": 0.72},
     "mouse": {"x": 0.76, "y": 0.64, "scale": 0.90, "alpha": 0.55, "mopacity": 0.85},
@@ -935,6 +1011,14 @@ class Engine(object):
         self._wb_meta_cache = {}
         self._wb_mouse_cache = {}
         self._wb_analysis_cache = {}
+        self._qual_cache = None
+        self._qual_t = 0.0
+        self.rec_names = {}
+        self.game_auto = _sanitize_game_auto(GAME_AUTO_DEFAULTS)
+        self.game_auto_active = ""
+        self.fg_proc = ""
+        self._ga_match_since = None
+        self._ga_leave_since = None
         self.wb_video = None
         self.wb_stage = _sanitize_wb_stage(WB_STAGE_DEFAULTS)
         self._load_settings()
@@ -970,10 +1054,13 @@ class Engine(object):
             ws = raw.get("wb_stage")
             if isinstance(ws, dict):
                 self.wb_stage = _sanitize_wb_stage(ws, WB_STAGE_DEFAULTS)
+            ga = raw.get("game_auto")
+            if isinstance(ga, dict):
+                self.game_auto = _sanitize_game_auto(ga, GAME_AUTO_DEFAULTS)
         except Exception:
             pass
 
-    def update_settings(self, full_mm=None, theme=None, mouse_span=None, mouse_hud=None, kb_hud=None, wb_stage=None, save=True):
+    def update_settings(self, full_mm=None, theme=None, mouse_span=None, mouse_hud=None, kb_hud=None, wb_stage=None, game_auto=None, save=True):
         with self.lock:
             if full_mm is not None:
                 try:
@@ -1001,6 +1088,8 @@ class Engine(object):
                 self.kb_hud_rev += 1
             if isinstance(wb_stage, dict):
                 self.wb_stage = _sanitize_wb_stage(wb_stage, self.wb_stage)
+            if isinstance(game_auto, dict):
+                self.game_auto = _sanitize_game_auto(game_auto, self.game_auto)
             snap = {
                 "full_mm": self.full_mm,
                 "theme": self.theme,
@@ -1008,6 +1097,7 @@ class Engine(object):
                 "mouse_hud": dict(self.mouse_hud),
                 "kb_hud": dict(self.kb_hud),
                 "wb_stage": dict(self.wb_stage),
+                "game_auto": dict(self.game_auto),
             }
             out = dict(snap)
             out["mouse_hud_rev"] = self.mouse_hud_rev
@@ -1244,7 +1334,7 @@ class Engine(object):
                     if ev is None:
                         continue
                     if ev[0] == "depth":
-                        self.on_depth(t, ev[1], ev[2])
+                        self.on_depth(t, ev[1], ev[2], src="hid")
                     else:
                         self.n_event += 1
             except Exception:
@@ -1348,7 +1438,7 @@ class Engine(object):
         else:
             self.vk_held.pop(vk, None)
 
-    def on_depth(self, t, idx, mm):
+    def on_depth(self, t, idx, mm, src="hid"):
         with self.lock:
             vk = self.mapping.get(idx)
             if vk is None:
@@ -1373,7 +1463,9 @@ class Engine(object):
             if self.recording:
                 if self.rec_t0 is None:
                     self.rec_t0 = t
-                self.rec.append((t, idx, mm))
+                self.rec.append((t, idx, mm, src))
+                if idx not in self.rec_names and vk is not None:
+                    self.rec_names[idx] = key_name(vk)
             st = self.keys.get(idx)
             if st is None:
                 st = self.keys[idx] = {"vk": self.mapping.get(idx), "mm": 0.0,
@@ -1400,11 +1492,27 @@ class Engine(object):
                 ps["samples"].append((t, mm))
                 press = dict(ps)
                 press["end"] = t
-                press["rise_ms"] = (press["last_peak"] - press["start"]) * 1000.0
-                press["fall_ms"] = (press["end"] - press["last_peak"]) * 1000.0
+                # First time reaching 95% of peak isolates the press-down phase from hold dwell
+                samps = ps["samples"]
+                tgt = press["peak"] * 0.95
+                first_peak_t = press["last_peak"]
+                for si, (st_i, smm_i) in enumerate(samps):
+                    if smm_i >= tgt:
+                        if si == 0:
+                            first_peak_t = st_i
+                        else:
+                            pt0, pm0 = samps[si - 1]
+                            frac = (tgt - pm0) / (smm_i - pm0) if smm_i > pm0 else 1.0
+                            frac = max(0.0, min(1.0, frac))
+                            first_peak_t = pt0 + (st_i - pt0) * frac
+                        break
+                first_peak_t = max(press["start"], min(press["last_peak"], first_peak_t))
+                press["rise_ms"] = max(0.0, (first_peak_t - press["start"]) * 1000.0)
+                press["hold_ms"] = max(0.0, (press["last_peak"] - first_peak_t) * 1000.0)
+                press["fall_ms"] = max(0.0, (press["end"] - press["last_peak"]) * 1000.0)
                 dur = press["rise_ms"]
-                press["speed"] = ((press["peak"] - ps["samples"][0][1]) / dur * 1000.0
-                                  if dur > 1 else 0.0)
+                press["speed"] = ((press["peak"] - samps[0][1]) / dur * 1000.0
+                                  if dur > 1.0 else 0.0)
                 press["rt"] = (press["peak"] - press["up"]) if press["up"] is not None else None
                 press["key"] = key_name(st["vk"]) if st["vk"] else "#%d" % idx
                 self.press_state[idx] = None
@@ -1594,7 +1702,7 @@ class Engine(object):
                         st = self.keys[idx] = {"vk": 0x41, "mm": 0.0, "count": 0, "speeds": []}
                     st["vk"] = 0x41 if name == "A" else (0x53 if name == "S"
                                                          else (0x44 if name == "D" else 0x20))
-                self.on_depth(now, idx, round(max(0.0, min(full, mm)), 2))
+                self.on_depth(now, idx, round(max(0.0, min(full, mm)), 2), src="demo")
             # Synthetic mouse figure-8 + burst clicks (scaled to ~14800-count G-SR III pad)
             mx = math.sin(dt_t * 1.35) * 5200.0
             my = math.sin(dt_t * 2.70) * 3000.0
@@ -1607,10 +1715,22 @@ class Engine(object):
             self.on_mouse(dx, dy, {"l": l_down, "r": r_down, "m": False, "x1": x1_down, "x2": False}, 0)
             time.sleep(0.01)
 
+    def _snapshot_key_names_locked(self):
+        out = {}
+        for idx, vk in self.mapping.items():
+            if vk is not None:
+                out[idx] = key_name(vk)
+        for idx, st in self.keys.items():
+            vk = st.get("vk")
+            if vk is not None:
+                out[idx] = key_name(vk)
+        return out
+
     def start_recording(self):
         with self.lock:
             self.rec = []
             self.rec_mouse = []
+            self.rec_names = self._snapshot_key_names_locked()
             self.mouse_rec_dropped = 0
             self.rec_t0 = None
             self.recording = True
@@ -1647,11 +1767,20 @@ class Engine(object):
         if batch:
             yield "".join(batch)
 
-    def save_recording(self, rec_rows=None, mouse_rows=None):
+    def save_recording(self, rec_rows=None, mouse_rows=None, names=None):
         """Write the current (or provided snapshot) recording and report wide.csv path."""
         with self.lock:
             r_rows = list(self.rec) if rec_rows is None else list(rec_rows)
             m_rows = list(self.rec_mouse) if mouse_rows is None else list(mouse_rows)
+            saving_names = getattr(self, "_saving_names", None)
+            if names is not None:
+                snap_names = dict(names)
+            elif saving_names is not None:
+                snap_names = dict(saving_names)
+            elif self.rec_names:
+                snap_names = dict(self.rec_names)
+            else:
+                snap_names = self._snapshot_key_names_locked()
         n = len(r_rows)
         nm = len(m_rows)
         has_mouse = nm > 0
@@ -1667,6 +1796,13 @@ class Engine(object):
         t0 = min(starts)
         min_dur = max(0.02 if not r_rows else 0.0,
                       (m_rows[-1][0] - t0) if m_rows else 0.0)
+        now_wall = time.time()
+        now_perf = time.perf_counter()
+        end_candidates = [min_dur]
+        if r_rows:
+            end_candidates.append(max(0.0, r_rows[-1][0] - t0))
+        rec_dur = max(end_candidates)
+        t0_ep = now_wall - max(0.0, now_perf - t0)
         base = recordings_dir()
         base_stamp = time.strftime("%Y%m%d-%H%M%S")
         stamp = base_stamp
@@ -1679,14 +1815,16 @@ class Engine(object):
         long_path = os.path.join(version_dir, "long.csv")
         wide_path = os.path.join(version_dir, "wide.csv")
         mouse_path = os.path.join(version_dir, "mouse.csv")
+        created_dir = False
         try:
             if not os.path.isdir(version_dir):
                 os.makedirs(version_dir)
+                created_dir = True
             # all files are written inside one fresh directory; the manifest
             # below is the only thing that makes the recording "committed"
             pairs = [
-                (long_path, self.long_lines(rows=r_rows, t0=t0)),
-                (wide_path, self.wide_lines(rows=r_rows, t0=t0, min_dur=min_dur)),
+                (long_path, self.long_lines(rows=r_rows, t0=t0, names=snap_names, t0_epoch=t0_ep)),
+                (wide_path, self.wide_lines(rows=r_rows, t0=t0, min_dur=min_dur, names=snap_names, t0_epoch=t0_ep)),
             ]
             if has_mouse:
                 pairs.append((mouse_path, self.mouse_lines(t0=t0, rows=m_rows)))
@@ -1700,11 +1838,14 @@ class Engine(object):
             check_list = [("long", long_path, 2), ("wide", wide_path, 2)]
             if has_mouse:
                 check_list.append(("mouse", mouse_path, 3))
+            wide_data_n = 0
             for key, path, min_lines in check_list:
                 with io.open(path, encoding="utf-8", errors="replace") as f:
                     lines = 0
-                    for _ in f:
+                    for ln in f:
                         lines += 1
+                        if key == "wide" and ln.strip() and not ln.startswith("#") and not ln.startswith("t_s"):
+                            wide_data_n += 1
                 sz = os.path.getsize(path)
                 integrity[key] = {"lines": lines, "bytes": sz,
                                   "ok": (lines >= min_lines and sz > 0)}
@@ -1722,15 +1863,12 @@ class Engine(object):
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "integrity": integrity,
             }
-            now_wall = time.time()
-            now_perf = time.perf_counter()
-            end_candidates = [min_dur]
-            if r_rows:
-                end_candidates.append(max(0.0, r_rows[-1][0] - t0))
-            rec_dur = max(end_candidates)
-            t0_ep = now_wall - max(0.0, now_perf - t0)
-            meta_obj = {"stamp": stamp, "t0_epoch": round(t0_ep, 3),
-                        "t1_epoch": round(t0_ep + rec_dur, 3), "duration": round(rec_dur, 3)}
+            meta_obj = {"stamp": stamp, "schema_version": 2,
+                        "t0_epoch": round(t0_ep, 3),
+                        "t1_epoch": round(t0_ep + rec_dur, 3),
+                        "duration": round(rec_dur, 3),
+                        "wide_samples": max(1, wide_data_n),
+                        "index_map": {str(k): v for k, v in sorted(snap_names.items())}}
             self._write_atomic(os.path.join(version_dir, "meta.json"),
                                json.dumps(meta_obj, ensure_ascii=False, indent=1))
             tmp = os.path.join(base, ".latest.tmp")
@@ -1740,6 +1878,8 @@ class Engine(object):
                 os.fsync(f.fileno())
             os.replace(tmp, os.path.join(base, "latest.json"))
         except Exception as exc:
+            if created_dir and os.path.isdir(version_dir):
+                shutil.rmtree(version_dir, ignore_errors=True)
             with self.lock:
                 self.notice = "\u4fdd\u5b58\u5931\u8d25\uff1a%s" % exc
             return None
@@ -1768,7 +1908,7 @@ class Engine(object):
                         items.append((idx, st["mm"]))
             for idx, mm in items:
                 try:
-                    self.on_depth(time.perf_counter(), idx, mm)
+                    self.on_depth(time.perf_counter(), idx, mm, src="hold")
                     self.hold_n += 1
                 except Exception:
                     pass
@@ -1825,7 +1965,7 @@ class Engine(object):
         while True:
             time.sleep(step)
             with self.lock:
-                busy = self.recording or self.auto
+                busy = self.recording or self.auto or bool(self.game_auto.get("enabled"))
             if busy:
                 self.last_client = time.time()
                 continue
@@ -1843,11 +1983,20 @@ class Engine(object):
             seg_rec, self.rec = self.rec, []
             seg_mouse, self.rec_mouse = self.rec_mouse, []
             seg_t0, self.rec_t0 = self.rec_t0, None
-        saved = self.save_recording(rec_rows=seg_rec, mouse_rows=seg_mouse)
+            seg_names = dict(self.rec_names)
+            self.rec_names = self._snapshot_key_names_locked()
+            self._saving_names = seg_names
+        try:
+            saved = self.save_recording(rec_rows=seg_rec, mouse_rows=seg_mouse)
+        finally:
+            with self.lock:
+                self._saving_names = None
         if not saved:
             with self.lock:
                 self.rec = seg_rec + self.rec
                 self.rec_mouse = seg_mouse + self.rec_mouse
+                seg_names.update(self.rec_names)
+                self.rec_names = seg_names
                 if seg_t0 is not None:
                     self.rec_t0 = seg_t0
                 elif self.rec_t0 is None:
@@ -1863,6 +2012,66 @@ class Engine(object):
         while True:
             time.sleep(max(15, interval))
             self.autosave_step(min_samples=20)
+
+    def game_auto_step(self, proc_name=None, now=None):
+        """Check foreground executable and start/stop recording by game whitelist."""
+        now = time.perf_counter() if now is None else float(now)
+        proc = get_foreground_process_name() if proc_name is None else str(proc_name or "")
+        do_stop = False
+        with self.lock:
+            self.fg_proc = proc
+            cfg = dict(self.game_auto)
+            if not cfg.get("enabled"):
+                self._ga_match_since = None
+                self._ga_leave_since = None
+                if self.game_auto_active:
+                    self.game_auto_active = ""
+                    if self.recording:
+                        self.recording = False
+                        do_stop = True
+                if do_stop:
+                    self.save_recording()
+                return "disabled"
+            games = set(str(g).strip().lower() for g in (cfg.get("games") or []) if str(g).strip())
+            matched = bool(proc) and (proc.lower() in games)
+            if matched:
+                self._ga_leave_since = None
+                if self.recording:
+                    return "recording"
+                if self._ga_match_since is None:
+                    self._ga_match_since = now
+                if now - self._ga_match_since >= float(cfg.get("start_delay", 3)):
+                    self._ga_match_since = None
+                    self.game_auto_active = proc
+                    self.start_recording()
+                    self.notice = "\u68c0\u6d4b\u5230\u6e38\u620f %s\uff0c\u5df2\u81ea\u52a8\u5f00\u59cb\u5f55\u5236" % proc
+                    return "started"
+                return "watching"
+            self._ga_match_since = None
+            if self.game_auto_active:
+                if not self.recording:
+                    self.game_auto_active = ""
+                    self._ga_leave_since = None
+                    return "idle"
+                if self._ga_leave_since is None:
+                    self._ga_leave_since = now
+                if now - self._ga_leave_since >= float(cfg.get("stop_delay", 15)):
+                    self.game_auto_active = ""
+                    self._ga_leave_since = None
+                    self.recording = False
+                    self.save_recording()
+                    self.notice = "\u5df2\u79bb\u5f00\u6e38\u620f\uff0c\u81ea\u52a8\u4fdd\u5b58\u5f55\u5236"
+                    return "stopped"
+                return "leaving"
+            return "idle"
+
+    def run_game_auto(self):
+        while not self.stop_io.is_set():
+            time.sleep(1.0)
+            try:
+                self.game_auto_step()
+            except Exception:
+                pass
 
     # ---- workbench -------------------------------------------------
     def _safe_stamp(self, stamp):
@@ -1896,6 +2105,7 @@ class Engine(object):
             if cached and cached[0] == sig:
                 return cached[1]
         keys, dur, samples = [], 0.0, 0
+        hz_hint = None
         with io.open(wide_path, "rb") as f:
             header_line = None
             while True:
@@ -1903,6 +2113,13 @@ class Engine(object):
                 if not raw:
                     break
                 if raw.startswith(b"#"):
+                    import re as _re
+                    hm = _re.search(br"(\d+(?:\.\d+)?)\s*Hz", raw)
+                    if hm:
+                        try:
+                            hz_hint = float(hm.group(1))
+                        except Exception:
+                            pass
                     continue
                 header_line = raw.decode("utf-8", "replace").strip()
                 break
@@ -1930,6 +2147,7 @@ class Engine(object):
                         t_first = float(first_raw[:c1])
                 f.seek(max(data_off, fsize - 8192))
                 tail = f.read().splitlines()
+                last_len = len(first_raw)
                 for raw in reversed(tail):
                     s = raw.strip()
                     if not s or s.startswith(b"#"):
@@ -1937,8 +2155,23 @@ class Engine(object):
                     c1 = s.find(b",")
                     if c1 > 0:
                         dur = float(s[:c1])
+                        last_len = len(raw)
                         break
-                samples = max(1, int(round(max(0.0, dur - t_first) * 100.0)) + 1)
+                meta_p = os.path.join(os.path.dirname(wide_path), "meta.json")
+                meta_samples = 0
+                if os.path.isfile(meta_p):
+                    try:
+                        with io.open(meta_p, encoding="utf-8") as mf:
+                            meta_samples = int(json.load(mf).get("wide_samples") or 0)
+                    except Exception:
+                        meta_samples = 0
+                if meta_samples > 0:
+                    samples = meta_samples
+                elif hz_hint and hz_hint > 0:
+                    samples = max(1, int(round(max(0.0, dur - t_first) * hz_hint)) + 1)
+                else:
+                    avg_b = max(12.0, (len(first_raw) + last_len) * 0.5)
+                    samples = max(1, int(round(max(0, fsize - data_off) / avg_b)))
         res = (keys, dur, samples)
         if sig is not None:
             if len(self._wb_meta_cache) > 128:
@@ -2349,6 +2582,101 @@ class Engine(object):
         heat = {"w": gw, "h": gh, "grid": grid, "max": max(grid) if grid else 0, "lmb": lmb_pts}
         return shots, heat
 
+    def _wb_detect_highlights(self, ts, keys, cols, strafes, wide_path):
+        import bisect, math
+        if not ts:
+            return []
+        dur = max(0.0, float(ts[-1]))
+        n_bins = max(1, int(dur) + 1)
+        b_still = [0] * n_bins
+        b_mov = [0] * n_bins
+        b_clean = [0] * n_bins
+        b_strafe = [0] * n_bins
+        b_press = [0] * n_bins
+        b_flick = [0] * n_bins
+        span, evts = self._load_mouse_events(wide_path)
+        move_idxs = [i for i, k in enumerate(keys) if k.upper() in ("W", "A", "S", "D")]
+        if evts:
+            b_disp = [0.0] * n_bins
+            prev_b = 0
+            last_shot = -1.0
+            for et, dx, dy, bmask, _ in evts:
+                bi = max(0, min(n_bins - 1, int(et)))
+                if dx or dy:
+                    b_disp[bi] += math.hypot(dx, dy)
+                if ((~prev_b) & bmask) & 1 and (et - last_shot) >= 0.04:
+                    last_shot = et
+                    ri = max(0, min(len(ts) - 1, bisect.bisect_right(ts, et) - 1))
+                    mm_max = max((cols[ci][ri] for ci in move_idxs), default=0.0)
+                    if mm_max < 0.30:
+                        b_still[bi] += 1
+                    else:
+                        b_mov[bi] += 1
+                prev_b = bmask
+            thresh_d = max(500.0, float(span or 14800) * 0.35)
+            for bi, dv in enumerate(b_disp):
+                if dv >= thresh_d:
+                    b_flick[bi] = 1
+        for ev in (strafes or {}).get("events", []):
+            bi = max(0, min(n_bins - 1, int(ev.get("t0", 0.0))))
+            if ev.get("clean"):
+                b_clean[bi] += 1
+            else:
+                b_strafe[bi] += 1
+        for arr in cols:
+            was_dn = False
+            for r_i, v in enumerate(arr):
+                dn = v > 0.25
+                if dn and not was_dn:
+                    b_press[max(0, min(n_bins - 1, int(ts[r_i])))] += 1
+                was_dn = dn
+        sec_sc = [
+            b_still[i] * 3.5 + b_mov[i] * 2.0 + b_clean[i] * 1.8 +
+            b_strafe[i] * 0.8 + b_flick[i] * 0.6 + min(6, b_press[i]) * 0.25
+            for i in range(n_bins)
+        ]
+        cands = []
+        win = min(5, n_bins)
+        for w0 in range(max(1, n_bins - win + 1)):
+            w1 = min(n_bins, w0 + win)
+            still_s = sum(b_still[w0:w1])
+            mov_s = sum(b_mov[w0:w1])
+            shots = still_s + mov_s
+            clean_s = sum(b_clean[w0:w1])
+            press_s = sum(b_press[w0:w1])
+            sc = sum(sec_sc[w0:w1])
+            if sc < 4.0 or (shots < 2 and clean_s < 2 and sc < 7.0):
+                continue
+            best_bi = max(range(w0, w1), key=lambda i: sec_sc[i])
+            peak_t = min(dur, best_bi + 0.5)
+            cands.append((sc, peak_t, shots, still_s, clean_s, press_s))
+        cands.sort(key=lambda x: -x[0])
+        kept = []
+        for c in cands:
+            if any(abs(c[1] - k[1]) < 8.0 for k in kept):
+                continue
+            kept.append(c)
+            if len(kept) >= 10:
+                break
+        out = []
+        for sc, peak_t, shots, still_s, clean_s, press_s in kept:
+            t0 = round(max(0.0, peak_t - 4.0), 2)
+            t1 = round(min(dur, peak_t + 4.0), 2)
+            parts = []
+            if shots:
+                parts.append("%d\u67aa" % shots)
+            if clean_s:
+                parts.append("%d\u6b21\u7eaf\u51c0\u6025\u505c" % clean_s)
+            if not parts:
+                parts.append("%d\u6b21\u8fde\u6309" % press_s)
+            out.append({
+                "t0": t0, "t1": t1, "peak_t": round(peak_t, 2),
+                "score": round(sc, 1), "shots": shots,
+                "still_shots": still_s, "clean_strafes": clean_s,
+                "tag": " \u00b7 ".join(parts),
+            })
+        return out
+
     def wb_analysis(self, stamp=None, pair=("A", "D")):
         manifest, _, _, wide = self._resolve_wide(stamp)
         if not manifest or not wide:
@@ -2394,6 +2722,7 @@ class Engine(object):
                        "avg_gap_ms": 0.0, "events": [], "worst": []}
         key_stats = self._wb_analyze_keys(ts, keys, cols)
         shots, heat = self._wb_analyze_mouse(wide, ts, keys, cols)
+        highlights = self._wb_detect_highlights(ts, keys, cols, strafes, wide)
         res = {
             "ok": True,
             "stamp": manifest.get("stamp"),
@@ -2404,6 +2733,7 @@ class Engine(object):
             "shots": shots,
             "key_stats": key_stats,
             "mouse_heat": heat,
+            "highlights": highlights,
         }
         if w_sig is not None:
             if len(self._wb_analysis_cache) >= 4:
@@ -3103,29 +3433,36 @@ class Engine(object):
         t = threading.Thread(target=pump_tracks); t.daemon = True; t.start()
         return True, tdir
 
-    def sample_quality(self):
-        """How healthy is the HID stream right now (or during the last N packets)."""
+    def sample_quality(self, force=False):
+        """How healthy is the HID stream right now (1 Hz cached)."""
         with self.lock:
+            now_p = time.perf_counter()
+            if not force and self._qual_cache is not None and (now_p - self._qual_t) < 1.0:
+                return dict(self._qual_cache)
             gaps = sorted(self.gaps)
             n = len(gaps)
             if not n:
-                return {"n": 0, "rate": round(self.depth_rate, 1), "mean_ms": 0.0,
-                        "p95_ms": 0.0, "p99_ms": 0.0, "max_ms": 0.0,
-                        "anomalies": self._gap_anomalies, "dropouts": 0}
-            def pct(q):
-                idx = min(n - 1, max(0, int(round(q * (n - 1)))))
-                return gaps[idx] * 1000.0
-            mean = sum(gaps) / n
-            return {
-                "n": n,
-                "rate": round(1.0 / mean, 1) if mean > 0 else 0.0,
-                "mean_ms": round(mean * 1000.0, 2),
-                "p95_ms": round(pct(0.95), 2),
-                "p99_ms": round(pct(0.99), 2),
-                "max_ms": round(gaps[-1] * 1000.0, 2),
-                "anomalies": self._gap_anomalies,
-                "dropouts": sum(1 for g in gaps if g > 0.5),
-            }
+                res = {"n": 0, "rate": round(self.depth_rate, 1), "mean_ms": 0.0,
+                       "p95_ms": 0.0, "p99_ms": 0.0, "max_ms": 0.0,
+                       "anomalies": self._gap_anomalies, "dropouts": 0}
+            else:
+                def pct(q):
+                    idx = min(n - 1, max(0, int(round(q * (n - 1)))))
+                    return gaps[idx] * 1000.0
+                mean = sum(gaps) / n
+                res = {
+                    "n": n,
+                    "rate": round(1.0 / mean, 1) if mean > 0 else 0.0,
+                    "mean_ms": round(mean * 1000.0, 2),
+                    "p95_ms": round(pct(0.95), 2),
+                    "p99_ms": round(pct(0.99), 2),
+                    "max_ms": round(gaps[-1] * 1000.0, 2),
+                    "anomalies": self._gap_anomalies,
+                    "dropouts": sum(1 for g in gaps if g > 0.5),
+                }
+            self._qual_cache = res
+            self._qual_t = now_p
+            return dict(res)
 
     def rate_tick(self):
         while True:
@@ -3235,7 +3572,7 @@ class Engine(object):
                 if now - st.get("t_last", 0.0) > silence:
                     stale.append(idx)
             for idx in stale:
-                self.on_depth(now, idx, 0.0)
+                self.on_depth(now, idx, 0.0, src="release")
 
     def apply_key_state(self, vk, down, now):
         """Apply one physical key transition. Shared by the edge detector and the
@@ -3374,6 +3711,9 @@ class Engine(object):
                 "watchdog_releases": self.released_by_watchdog,
                 "mapping_gen": self.mapping_gen,
                 "auto": self.auto,
+                "game_auto": dict(self.game_auto),
+                "game_auto_active": self.game_auto_active,
+                "fg_proc": self.fg_proc,
                 "version": VERSION,
                 "token": self.token,
                 "full_mm": round(self.full_mm, 2),
@@ -3394,9 +3734,7 @@ class Engine(object):
                 "rec_dur": (max(0.0, round(time.perf_counter() - self.rec_t0, 1))
                             if (self.recording and self.rec_t0) else 0.0),
                 "st": self._stats_locked(),
-                "rec": [[int(t - self.t0), p["key"], round(p["peak"], 2),
-                         round(p["rise_ms"]), round(p["speed"]), p["rt"]]
-                        for t, p in []][:0] or self._recent_locked(),
+                "rec": self._recent_locked(),
             }
         return out
 
@@ -3405,7 +3743,8 @@ class Engine(object):
         if not p:
             return None
         return {"key": p["key"], "peak": round(p["peak"], 2),
-                "rise": round(p["rise_ms"]), "fall": round(p["fall_ms"]),
+                "rise": round(p["rise_ms"]), "hold": round(p.get("hold_ms", 0.0)),
+                "fall": round(p["fall_ms"]),
                 "speed": round(p["speed"]), "down": (None if p["down"] is None
                                                     else round(p["down"], 2)),
                 "up": (None if p["up"] is None else round(p["up"], 2)),
@@ -3419,42 +3758,77 @@ class Engine(object):
         return out
 
     # ---- exports -----------------------------------------------------
-    def long_lines(self, rows=None, t0=None):
-        """Yield the long-format CSV line by line (no giant string in memory)."""
+    def _resolve_rec_names_locked(self, names=None):
+        if names is not None:
+            return dict(names)
+        if self.rec_names:
+            return dict(self.rec_names)
+        return self._snapshot_key_names_locked()
+
+    def _wall_formatter(self, base_ep):
+        cache = {}
+        def fmt_wall(rel_s):
+            ep = base_ep + max(0.0, rel_s)
+            sec = int(ep)
+            ms = int(round((ep - sec) * 1000.0))
+            if ms >= 1000:
+                sec += 1
+                ms -= 1000
+            prefix = cache.get(sec)
+            if prefix is None:
+                if len(cache) > 512:
+                    cache.clear()
+                prefix = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(sec))
+                cache[sec] = prefix
+            return "%s.%03d" % (prefix, ms)
+        return fmt_wall
+
+    def long_lines(self, rows=None, t0=None, names=None, t0_epoch=None):
+        """Yield the long-format CSV line by line (frozen key map, per-row wall, src provenance)."""
         with self.lock:
             rows = list(self.rec) if rows is None else list(rows)
-            names = {i: (key_name(s["vk"]) if s["vk"] else "k%d" % i)
-                     for i, s in self.keys.items()}
-        yield "# tool=depth-live  device=ROG FALCHION ACE 75 HE (VID 0B05 PID 1C7D)\n"
-        yield "# unit=0.01mm  full=%.2fmm  started=%s\n" % (self.full_mm, self.started)
-        yield "t_s,wall,key,index,mm\n"
+            names = self._resolve_rec_names_locked(names)
+        if t0 is None:
+            t0 = rows[0][0] if rows else time.perf_counter()
+        base_ep = float(t0_epoch) if t0_epoch is not None else (time.time() - max(0.0, time.perf_counter() - t0))
+        hold_n = sum(1 for r in rows if len(r) >= 4 and r[3] == "hold")
+        idx_map = json.dumps({str(k): v for k, v in sorted(names.items())}, ensure_ascii=False, separators=(",", ":"))
+        yield "# tool=depth-live  schema_version=2  device=ROG FALCHION ACE 75 HE (VID 0B05 PID 1C7D)\n"
+        yield "# unit=0.01mm  full=%.2fmm  t0_epoch=%.3f  hold_emitted=%d  started=%s\n" % (self.full_mm, base_ep, hold_n, self.started)
+        yield "# index_map=%s\n" % idx_map
+        yield "t_s,wall,key,index,mm,src\n"
         if not rows:
             yield "# nothing recorded -- press 开始录制 first\n"
             return
-        if t0 is None:
-            t0 = rows[0][0]
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        fmt_wall = self._wall_formatter(base_ep)
         for i in range(0, len(rows), 500):
             chunk = []
-            for t, idx, mm in rows[i:i + 500]:
-                chunk.append("%.6f,%s,%s,%d,%.2f\n"
-                             % (max(0.0, t - t0), stamp, names.get(idx, ""), idx, mm))
+            for row in rows[i:i + 500]:
+                t, idx, mm = row[:3]
+                src = row[3] if len(row) >= 4 else "hid"
+                rel = max(0.0, t - t0)
+                chunk.append("%.6f,%s,%s,%d,%.2f,%s\n"
+                             % (rel, fmt_wall(rel), names.get(idx, "k%d" % idx), idx, mm, src))
             yield "".join(chunk)
 
-    def wide_lines(self, step=0.01, rows=None, t0=None, min_dur=0.0):
+    def wide_lines(self, step=0.01, rows=None, t0=None, min_dur=0.0, names=None, t0_epoch=None):
         """Yield the fixed-rate matrix CSV line by line."""
         with self.lock:
             rows = list(self.rec) if rows is None else list(rows)
-            names = {i: (key_name(s["vk"]) if s["vk"] else "k%d" % i)
-                     for i, s in self.keys.items()}
-        yield "# tool=depth-live  wide matrix %.0f Hz  depth in mm\n" % (1.0 / step)
+            names = self._resolve_rec_names_locked(names)
+        if t0 is None:
+            t0 = rows[0][0] if rows else time.perf_counter()
+        base_ep = float(t0_epoch) if t0_epoch is not None else (time.time() - max(0.0, time.perf_counter() - t0))
+        hold_n = sum(1 for r in rows if len(r) >= 4 and r[3] == "hold")
+        idx_map = json.dumps({str(k): v for k, v in sorted(names.items())}, ensure_ascii=False, separators=(",", ":"))
+        yield "# tool=depth-live  schema_version=2  wide matrix %.0f Hz  depth in mm  t0_epoch=%.3f  hold_emitted=%d\n" % (1.0 / step, base_ep, hold_n)
+        yield "# index_map=%s\n" % idx_map
         if not rows and min_dur <= 0.0:
             yield "# nothing recorded -- press 开始录制 first\nt_s\n"
             return
-        if t0 is None:
-            t0 = rows[0][0] if rows else 0.0
         series = {}
-        for t, idx, mm in rows:
+        for row in rows:
+            t, idx, mm = row[:3]
             series.setdefault(idx, []).append((max(0.0, t - t0), mm))
         # keys touched outside the recorded window have no samples: drop them,
         # otherwise they contribute empty columns and break the duration calc
@@ -3466,7 +3840,7 @@ class Engine(object):
         yield header + "\n"
         cur = dict((i, 0) for i in cols)
         n = int(dur / step) + 1
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        fmt_wall = self._wall_formatter(base_ep)
         batch = []
         for k in range(n):
             ts = k * step
@@ -3488,7 +3862,8 @@ class Engine(object):
                     cells.append("%.2f" % (a[1] + (b[1] - a[1]) * f))
                 else:
                     cells.append("%.2f" % (arr[j][1] if ts - arr[j][0] < 0.12 else 0.0))
-            line = ("%.3f,%s,%s\n" % (ts, stamp, ",".join(cells))) if cols else ("%.3f,%s\n" % (ts, stamp))
+            w_s = fmt_wall(ts)
+            line = ("%.3f,%s,%s\n" % (ts, w_s, ",".join(cells))) if cols else ("%.3f,%s\n" % (ts, w_s))
             batch.append(line)
             if len(batch) >= 500:
                 yield "".join(batch)
@@ -3735,18 +4110,17 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif url.path in ("/rec/start", "/rec/stop", "/rec/clear"):
-            with ENGINE.lock:
-                if url.path == "/rec/start":
-                    ENGINE.rec = []
-                    ENGINE.rec_mouse = []
-                    ENGINE.rec_t0 = None
-                    ENGINE.recording = True
-                elif url.path == "/rec/stop":
-                    ENGINE.recording = False
-                else:
-                    ENGINE.rec = []
-                    ENGINE.rec_mouse = []
-                    ENGINE.rec_t0 = None
+            if url.path == "/rec/start":
+                ENGINE.start_recording()
+            else:
+                with ENGINE.lock:
+                    if url.path == "/rec/stop":
+                        ENGINE.recording = False
+                    else:
+                        ENGINE.rec = []
+                        ENGINE.rec_mouse = []
+                        ENGINE.rec_names = {}
+                        ENGINE.rec_t0 = None
             if url.path == "/rec/stop":
                 ENGINE.save_recording()
             body = b"ok"
@@ -3968,12 +4342,14 @@ class Handler(BaseHTTPRequestHandler):
             span_v = body_obj.get("mouse_span", (q.get("mouse_span") or [None])[0])
             mh_v = body_obj.get("mouse_hud") if isinstance(body_obj.get("mouse_hud"), dict) else None
             kh_v = body_obj.get("kb_hud") if isinstance(body_obj.get("kb_hud"), dict) else None
+            ga_v = body_obj.get("game_auto") if isinstance(body_obj.get("game_auto"), dict) else None
             snap = ENGINE.update_settings(full_mm=full_v, theme=theme_v, mouse_span=span_v,
-                                          mouse_hud=mh_v, kb_hud=kh_v, save=True)
+                                          mouse_hud=mh_v, kb_hud=kh_v, game_auto=ga_v, save=True)
             self._send_json({"ok": True, "full_mm": snap["full_mm"],
                              "theme": snap["theme"], "mouse_span": snap["mouse_span"],
                              "mouse_hud": snap["mouse_hud"], "mouse_hud_rev": snap["mouse_hud_rev"],
-                             "kb_hud": snap["kb_hud"], "kb_hud_rev": snap["kb_hud_rev"]})
+                             "kb_hud": snap["kb_hud"], "kb_hud_rev": snap["kb_hud_rev"],
+                             "game_auto": snap["game_auto"]})
         elif url.path == "/resetmap":
             ENGINE.reset_mapping()
             body = b"ok"
@@ -4353,6 +4729,22 @@ PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="pop-sec">
+          <div class="pop-lbl"><span>进游戏自动录制</span><span class="num" id="gaStatus">已关闭</span></div>
+          <div class="pop-row" style="margin-bottom:6px">
+            <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">
+              <input id="gaEnable" type="checkbox" onchange="applyGameAuto()" style="accent-color:#38bdf8"> 开启白名单检测
+            </label>
+          </div>
+          <div class="pop-row" style="margin-bottom:6px">
+            <input id="gaGames" class="mini-in" style="width:100%;font-size:11px" value="VALORANT-Win64-Shipping.exe,cs2.exe,r5apex.exe,Overwatch.exe,TslGame.exe" title="逗号分隔进程名">
+          </div>
+          <div class="pop-row">
+            <span style="font-size:11px;color:var(--dim)">进</span><input id="gaStart" class="mini-in num" type="number" min="0" max="30" value="3" style="width:46px">
+            <span style="font-size:11px;color:var(--dim)">离</span><input id="gaStop" class="mini-in num" type="number" min="1" max="120" value="15" style="width:50px">
+            <button class="chip" type="button" onclick="applyGameAuto()">保存</button>
+          </div>
+        </div>
+        <div class="pop-sec">
           <button class="menu-item" type="button" onclick="closePops(); showTip('左键点击键帽再按物理键绑定；右键点击键帽解除单个绑定', 3600)"><span>键位绑定说明</span></button>
           <button class="menu-item" type="button" onclick="closePops(); api('/resetmap').then(()=>location.reload())"><span>重新识别全部键位</span></button>
           <button class="menu-item" type="button" onclick="closePops(); api('/reset').then(()=>location.reload())"><span>清空统计与重录</span></button>
@@ -4583,6 +4975,27 @@ function applyStrafe() {
       else showTip('无效的急停键对');
     });
 }
+function applyGameAuto() {
+  const en = document.getElementById('gaEnable');
+  const gs = document.getElementById('gaGames');
+  const st = document.getElementById('gaStart');
+  const sp = document.getElementById('gaStop');
+  const payload = {
+    game_auto: {
+      enabled: !!(en && en.checked),
+      games: (gs && gs.value) || '',
+      start_delay: Number((st && st.value) || 3),
+      stop_delay: Number((sp && sp.value) || 15)
+    }
+  };
+  fetch('/settings', {
+    method: 'POST',
+    headers: { 'X-Depth-Token': window.__token || '' },
+    body: JSON.stringify(payload)
+  }).then(r => r.json()).then(j => {
+    if (j && j.ok) showTip(payload.game_auto.enabled ? '进游戏自动录制已开启' : '进游戏自动录制已关闭');
+  }).catch(() => {});
+}
 function showTip(text, ms) {
   const t = document.getElementById('toast');
   t.textContent = text; t.style.display = 'flex';
@@ -4710,6 +5123,17 @@ es.onmessage = ev => {
   autoMode = !!m.auto;
   const ab = document.getElementById('autoBtn');
   if (ab) ab.classList.toggle('on', autoMode);
+  if (m.game_auto) {
+    const ga = m.game_auto;
+    const en = document.getElementById('gaEnable'), gs = document.getElementById('gaGames'),
+          st = document.getElementById('gaStart'), sp = document.getElementById('gaStop'),
+          stLbl = document.getElementById('gaStatus');
+    if (en && document.activeElement !== en) en.checked = !!ga.enabled;
+    if (gs && document.activeElement !== gs) gs.value = (ga.games || []).join(',');
+    if (st && document.activeElement !== st) st.value = String(ga.start_delay != null ? ga.start_delay : 3);
+    if (sp && document.activeElement !== sp) sp.value = String(ga.stop_delay != null ? ga.stop_delay : 15);
+    if (stLbl) stLbl.textContent = m.game_auto_active ? ('录制 ' + m.game_auto_active) : (ga.enabled ? '监听中' : '已关闭');
+  }
   rec.on = !!m.recording; rec.n = m.rec_n || 0; rec.dur = m.rec_dur || 0;
 };
 
@@ -6501,6 +6925,12 @@ def workbench_html():
   .ks-tbl { width:100%; border-collapse:collapse; font-size:11px; margin-top:6px; }
   .ks-tbl th { text-align:left; color:var(--dim); font-weight:500; padding:3px 4px; border-bottom:1px solid var(--edge); }
   .ks-tbl td { padding:4px 4px; border-bottom:1px solid rgba(255,255,255,.04); }
+  .hl-strip { margin-top:10px; background:#0d1017; border:1px solid var(--edge); border-radius:9px; padding:9px 11px; }
+  .hl-list { display:flex; flex-wrap:wrap; gap:6px; margin-top:7px; }
+  .hl-chip { display:inline-flex; align-items:center; gap:7px; padding:4px 10px; border-radius:7px; font-size:12px;
+             background:rgba(251,191,36,.09); border:1px solid rgba(251,191,36,.32); color:#fde68a; cursor:pointer; }
+  .hl-chip:hover { background:rgba(251,191,36,.18); border-color:rgba(251,191,36,.62); color:#fff; }
+  .hl-chip b { color:#fbbf24; font-weight:600; }
   @media (max-width:1120px) { .studio-grid { grid-template-columns:1fr; } .inspector { position:static; } }
   @media (max-width:920px) { .kpi-grid { grid-template-columns:repeat(2,1fr); } .diag-cols { grid-template-columns:1fr; } }
 </style></head><body>
@@ -6707,6 +7137,13 @@ def workbench_html():
       <div class="kpi"><div class="kl">平均重叠 / 最差</div><div id="k_ov" class="kv num">—</div><div id="k_ov_s" class="ks num">平均空窗 —</div></div>
       <div class="kpi"><div class="kl">急停到位开枪率</div><div id="k_shot" class="kv num">—</div><div id="k_shot_s" class="ks num">需含鼠标录制</div></div>
       <div class="kpi"><div class="kl">触发/峰值一致性</div><div id="k_cons" class="kv num">—</div><div id="k_cons_s" class="ks num">标准差越小越稳</div></div>
+    </div>
+    <div id="highlightBox" class="hl-strip">
+      <div class="row" style="justify-content:space-between">
+        <span class="sub">高光片段推荐（点击一键框选并跳转）</span>
+        <span id="highlightCount" class="sub num">—</span>
+      </div>
+      <div id="highlightList" class="hl-list"><span class="sub">暂无高光片段</span></div>
     </div>
     <div class="diag-cols">
       <div class="diag-box">
@@ -6949,6 +7386,17 @@ function renderWaveCache() {
     c.moveTo(x0, RULER_H); c.lineTo(x0, h);
     c.moveTo(x1, RULER_H); c.lineTo(x1, h);
     c.stroke();
+  }
+
+  if (showDiag && analysis && analysis.ok && analysis.highlights) {
+    for (const hl of analysis.highlights) {
+      if (hl.t1 < view[0] || hl.t0 > view[1]) continue;
+      const hx0 = Math.max(0, xOf(hl.t0)), hx1 = Math.min(w, xOf(hl.t1));
+      if (hx1 > hx0) {
+        c.fillStyle = 'rgba(251,191,36,0.88)';
+        c.fillRect(hx0, RULER_H - 3, Math.max(3, hx1 - hx0), 3);
+      }
+    }
   }
 
   if (showDiag && analysis && analysis.ok && analysis.strafes && analysis.strafes.events) {
@@ -7780,6 +8228,22 @@ function toggleDiag() {
   draw(true);
 }
 
+function selectHighlight(t0, t1) {
+  if (!data || !data.ok) return;
+  if (playing) togglePlay();
+  const dur = data.duration || 1;
+  const a = Math.max(0, Math.min(dur, t0)), b = Math.max(a, Math.min(dur, t1));
+  playT = a;
+  hoverT = null;
+  setSel(a, b);
+  view = [Math.max(0, a - 2.0), Math.min(dur, b + 2.0)];
+  draw(true);
+  ensurePlaybackHd(a, true);
+  syncVideoToPlayT();
+  scheduleLodFetch();
+  renderPreviewAt(a);
+}
+
 function jumpToMoment(t) {
   if (!data || !data.ok) return;
   if (playing) togglePlay();
@@ -7810,16 +8274,27 @@ function renderAnalysis() {
   const sEl = document.getElementById('worstStrafeList');
   const mEl = document.getElementById('movingShotList');
   const kEl = document.getElementById('keyStatsBody');
+  const hEl = document.getElementById('highlightList');
+  const hcEl = document.getElementById('highlightCount');
   const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   if (!analysis || !analysis.ok) {
     setTxt('k_clean', '—'); setTxt('k_clean_s', '暂无数据');
     setTxt('k_ov', '—'); setTxt('k_ov_s', '—');
     setTxt('k_shot', '—'); setTxt('k_shot_s', '需含鼠标录制');
     setTxt('k_cons', '—'); setTxt('k_cons_s', '—');
+    if (hcEl) hcEl.textContent = '—';
+    if (hEl) hEl.innerHTML = '<span class="sub">暂无高光片段</span>';
     if (sEl) sEl.innerHTML = '<span class="sub">—</span>';
     if (mEl) mEl.innerHTML = '<span class="sub">—</span>';
     if (kEl) kEl.innerHTML = '<tr><td colspan="5" class="sub">—</td></tr>';
     return;
+  }
+  const hls = analysis.highlights || [];
+  if (hcEl) hcEl.textContent = hls.length ? (hls.length + ' 段高光') : '未检测到高密度战斗';
+  if (hEl) {
+    hEl.innerHTML = hls.length
+      ? hls.map(h => '<button type="button" class="hl-chip" onclick="selectHighlight(' + h.t0 + ',' + h.t1 + ')"><b class="num">' + fmt(h.t0) + 's–' + fmt(h.t1) + 's</b><span>' + (h.tag || '') + '</span></button>').join('')
+      : '<span class="sub">录制中暂无明显连射/急停高光片段</span>';
   }
   const st = analysis.strafes || {};
   setTxt('k_clean', st.clean_pct != null ? (st.clean_pct.toFixed(1) + '%') : '—');
@@ -8390,8 +8865,10 @@ def main():
     if args.full is not None:
         ENGINE.update_settings(full_mm=args.full, save=False)
 
+    tp_ok = False
     try:
         kernel32.timeBeginPeriod(1)
+        tp_ok = True
     except Exception:
         pass
 
@@ -8440,9 +8917,10 @@ def main():
         t.start()
 
     if not args.demo:
-        th = threading.Thread(target=ENGINE.run_hold)
-        th.daemon = True
-        th.start()
+        for fn in (ENGINE.run_hold, ENGINE.run_game_auto):
+            th = threading.Thread(target=fn)
+            th.daemon = True
+            th.start()
 
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     srv_ref[0] = srv
@@ -8460,6 +8938,11 @@ def main():
         pass
     finally:
         ENGINE.shutdown_app(srv)
+        if tp_ok:
+            try:
+                kernel32.timeEndPeriod(1)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
