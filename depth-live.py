@@ -243,7 +243,7 @@ def recordings_dir():
     if h:
         return os.path.join(h, "recordings")
     return os.path.join(os.path.expanduser("~"), "Documents", "depth-recordings")
-VERSION = "1.21.0"
+VERSION = "1.22.0"
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
 FILE_SHARE_READ = 0x00000001
@@ -992,7 +992,24 @@ def _rt_normalize_cfg(cfg, full_mm=3.50):
     }
 
 
-def _rt_simulate_key(ts, depths, cfg, want_details=True):
+def _rt_run_indices(depths):
+    """Skip interiors of flat runs, retaining both ends for interpolation.
+
+    Keep a second sample for dead-zone state changes after initial actuation.
+    Indices refer to the original recording, including for anomaly slices.
+    """
+    n = len(depths)
+    if n < 4:
+        return None
+    keep = array.array("I", (0, 1))
+    for i in range(2, n - 1):
+        if not (depths[i-2] == depths[i-1] == depths[i] == depths[i+1]):
+            keep.append(i)
+    keep.append(n - 1)
+    return keep if len(keep) < n * 0.8 else None
+
+
+def _rt_simulate_key(ts, depths, cfg, want_details=True, indices=None):
     """Simulate a single magnetic switch travel curve with sub-frame linear interpolation."""
     c = _rt_normalize_cfg(cfg, cfg.get("full_mm", 3.50) if isinstance(cfg, dict) else 3.50)
     n = min(len(ts), len(depths))
@@ -1018,7 +1035,7 @@ def _rt_simulate_key(ts, depths, cfg, want_details=True):
     t_prev = ts[0]
     x_prev = depths[0]
 
-    for i in range(n):
+    for i in (range(n) if want_details or indices is None else indices):
         t = ts[i]
         x = depths[i]
         prev_active = active
@@ -1034,9 +1051,11 @@ def _rt_simulate_key(ts, depths, cfg, want_details=True):
         else:
             if x <= top_dz:
                 if active:
+                    # A falling sample may cross both thresholds. Release at
+                    # the first crossing, then disarm at the top dead zone.
                     active = False
-                    reason = "top_dz_reset"
-                    x_th = top_dz
+                    x_th = max(top_dz, min(ext, bot_cap) - rt_up)
+                    reason = "rt_up" if x_th > top_dz else "top_dz_reset"
                 rt_armed = False
                 ext = x
             elif not rt_armed:
@@ -1450,9 +1469,17 @@ class Engine(object):
         self.samples = []            # (t, index, mm) live ring, for the UI only
         self._abs = 0                # absolute sample counter (monotonic)
         self.recording = False
+        # Acquire this before self.lock. Disk I/O must never block input callbacks.
+        self._rec_lock = threading.RLock()
+        self.rec_session = None
+        self.rec_pending = False
+        self.rec_path = None
+        self.rec_calibration = False
         self.rec = []                # (t, index, mm) only while recording
         self.rec_mouse = []          # (t, dx, dy, btn_mask, wheel) only while recording
-        self.max_rec_mouse = 300000  # hard cap for long recordings (~20MB max)
+        self.max_rec_mouse = 300000
+        self._capacity_ready = threading.Event()
+        self._last_segment = None
         self.mouse_rec_dropped = 0
         self.rec_t0 = None
         self.keys = {}               # index -> {"vk":..,"mm":..}
@@ -1523,6 +1550,8 @@ class Engine(object):
         self._wb_meta_cache = {}
         self._wb_mouse_cache = {}
         self._wb_analysis_cache = {}
+        self._rt_lock = threading.RLock()
+        self._rt_window = None
         self._qual_cache = None
         self._qual_t = 0.0
         self.stop_evt = self.stop_io
@@ -2071,6 +2100,8 @@ class Engine(object):
                 if self.rec_t0 is None:
                     self.rec_t0 = ts
                 self.rec_mouse.append((ts, int(dx), int(dy), self._mouse_btn_mask_locked(), int(wheel)))
+                if self.max_rec_mouse > 0 and len(self.rec_mouse) == self.max_rec_mouse * 4 // 5:
+                    self._capacity_ready.set()
                 if self.max_rec_mouse > 0 and len(self.rec_mouse) > self.max_rec_mouse:
                     drop = max(1, self.max_rec_mouse // 5)
                     del self.rec_mouse[:drop]
@@ -2251,23 +2282,85 @@ class Engine(object):
                 out[idx] = key_name(vk)
         return out
 
-    def start_recording(self):
-        with self.lock:
+    def start_recording(self, calibration=False):
+        with self._rec_lock, self.lock:
+            if self.rec_pending or self.stop_io.is_set():
+                self.notice = "请先重试保存当前录制"
+                return False
+            if self.recording:
+                return not (calibration or self.rec_calibration)
+            self.rec_session = secrets.token_hex(12)
+            self._last_segment = None
+            self.rec_calibration = calibration
+            self.rec_path = None
             self.rec = []
             self.rec_mouse = []
             self.rec_names = self._snapshot_key_names_locked()
             self.mouse_rec_dropped = 0
             self.rec_t0 = None
             self.recording = True
-            self.notice = "\u5f55\u5236\u4e2d"
-        return True
+            self.notice = "录制中"
+            return True
 
     def stop_recording(self, save=True):
-        with self.lock:
-            self.recording = False
-        if save:
-            return self.save_recording()
-        return None
+        with self._rec_lock:
+            with self.lock:
+                if self.recording:
+                    self.recording = False
+                    self.auto = False
+                    self.rec_pending = bool(self.rec or self.rec_mouse)
+                    if not self.rec_pending:
+                        self.rec_path = self._last_segment
+                    self.rec_calibration = False
+                if not save or not self.rec_pending:
+                    return self.rec_path
+            try:
+                path = self.save_recording()
+            except Exception:
+                _log_exc("stop_recording")
+                path = None
+            with self.lock:
+                self.rec_path = path
+                self.rec_pending = not path
+                if not path:
+                    self.notice = "保存失败，数据仍在内存中，请重试保存"
+                return path
+
+    def recording_command(self, path, query):
+        with self._rec_lock:
+            if path == "/rec/clear":
+                with self.lock:
+                    self.rec, self.rec_mouse, self.rec_names = [], [], {}
+                    self.rec_t0 = self.rec_path = self._last_segment = None
+                    self.mouse_rec_dropped = 0
+                    self.rec_pending = False
+                return {"ok": True}, 200
+            auto = path == "/auto"
+            if path == "/rec/start" or (auto and query.get("on", ["1"])[0] != "0"):
+                calibration = query.get("cal", ["0"])[0] == "1"
+                if not self.start_recording(calibration=calibration):
+                    reason = "请先重试保存当前录制" if self.rec_pending else "已有录制进行中，请先停止再校准"
+                    return {"ok": False, "error": reason}, 409
+                if auto and not self.auto:
+                    self.enable_auto()
+                return {"ok": True, "session": self.rec_session}, 200
+
+            session = query.get("session", [None])[0]
+            if session is not None and session != self.rec_session:
+                return {"ok": False, "error": "录制已切换，未停止新会话"}, 409
+            saved = self.stop_recording()
+            if self.rec_pending:
+                return {"ok": False, "error": self.notice}, 409
+            if session is not None and not saved:
+                return {"ok": False, "error": "校准没有录到数据，请重试"}, 422
+            stamp = os.path.basename(os.path.dirname(saved)) if saved else None
+            return {"ok": True, "stamp": stamp}, 200
+
+    def enable_auto(self):
+        with self._rec_lock:
+            self.auto = True
+            self.notice = "自动录制中，每 2 分钟保存一段"
+            threading.Thread(target=self.run_autosave, args=(120, self.rec_session), daemon=True).start()
 
     def mouse_lines(self, t0=None, rows=None):
         """Yield synchronized mouse CSV aligned to the same perf_counter t0 as long/wide CSV."""
@@ -2297,6 +2390,9 @@ class Engine(object):
         with self.lock:
             r_rows = list(self.rec) if rec_rows is None else list(rec_rows)
             m_rows = list(self.rec_mouse) if mouse_rows is None else list(mouse_rows)
+            dropped = getattr(self, "_saving_dropped", None)
+            if dropped is None:
+                dropped = self.mouse_rec_dropped
             saving_names = getattr(self, "_saving_names", None)
             if names is not None:
                 snap_names = dict(names)
@@ -2381,6 +2477,7 @@ class Engine(object):
                 "stamp": stamp,
                 "samples": n or nm,
                 "mouse_samples": nm,
+                "mouse_dropped": dropped,
                 "long": os.path.relpath(long_path, base).replace("\\", "/"),
                 "wide": os.path.relpath(wide_path, base).replace("\\", "/"),
                 "mouse": (os.path.relpath(mouse_path, base).replace("\\", "/")
@@ -2393,6 +2490,7 @@ class Engine(object):
                         "t1_epoch": round(t0_ep + rec_dur, 3),
                         "duration": round(rec_dur, 3),
                         "wide_samples": max(1, wide_data_n),
+                        "mouse_dropped": dropped,
                         "index_map": {str(k): v for k, v in sorted(snap_names.items())}}
             self._write_atomic(os.path.join(version_dir, "meta.json"),
                                json.dumps(meta_obj, ensure_ascii=False, indent=1))
@@ -2440,17 +2538,12 @@ class Engine(object):
 
     def request_quit(self, srv, defer=False):
         """Save first; if the recording cannot be written, stay alive."""
-        try:
-            if self.recording:
-                path = self.stop_recording(save=True)
-                with self.lock:
-                    pending = len(self.rec) + len(self.rec_mouse)
-                if pending and not path:
-                    self.notice = "\u4fdd\u5b58\u5931\u8d25\uff0c\u672a\u9000\u51fa"
+        with self._rec_lock:
+            if self.recording or self.rec_pending:
+                self.stop_recording()
+                if self.rec_pending:
                     return False
-        except Exception:
-            _log_exc("request_quit save")
-            return False
+            self.stop_io.set()
         return self.shutdown_app(srv, defer)
 
     def shutdown_app(self, srv, defer=False):
@@ -2489,16 +2582,21 @@ class Engine(object):
         step = min(1.5, max(0.2, seconds / 4.0))
         while True:
             time.sleep(step)
-            with self.lock:
-                busy = self.recording or self.auto or bool(self.game_auto.get("enabled"))
-            if busy:
-                self.last_client = time.time()
-                continue
-            if time.time() - self.last_client > seconds:
-                self.shutdown_app(srv)          # same ordered path as /quit
-                return
+            with self._rec_lock, self.lock:
+                if self.recording or self.rec_pending or self.auto or self.game_auto.get("enabled"):
+                    self.last_client = time.time()
+                    continue
+                if time.time() - self.last_client <= seconds:
+                    continue
+                self.stop_io.set()
+            self.shutdown_app(srv)
+            return
 
     def autosave_step(self, min_samples=20):
+        with self._rec_lock:
+            return self._autosave_step(min_samples)
+
+    def _autosave_step(self, min_samples):
         """Atomically swap recording buffers before saving; restore on failure."""
         with self.lock:
             if not self.recording:
@@ -2511,13 +2609,19 @@ class Engine(object):
             seg_names = dict(self.rec_names)
             self.rec_names = self._snapshot_key_names_locked()
             self._saving_names = seg_names
+            dropped, self.mouse_rec_dropped = self.mouse_rec_dropped, 0
+            self._saving_dropped = dropped
         try:
             saved = self.save_recording(rec_rows=seg_rec, mouse_rows=seg_mouse)
+        except Exception:
+            saved = None
+            _log_exc("autosave")
         finally:
             with self.lock:
-                self._saving_names = None
+                self._saving_names = self._saving_dropped = None
         if not saved:
             with self.lock:
+                self.mouse_rec_dropped += dropped
                 self.rec = seg_rec + self.rec
                 self.rec_mouse = seg_mouse + self.rec_mouse
                 seg_names.update(self.rec_names)
@@ -2530,19 +2634,44 @@ class Engine(object):
                     elif self.rec_mouse:
                         self.rec_t0 = self.rec_mouse[0][0]
             return None
+        self._last_segment = saved
         return saved
 
-    def run_autosave(self, interval):
-        """Auto mode: save a segment every `interval` seconds and keep going."""
-        while True:
-            time.sleep(max(15, interval))
-            self.autosave_step(min_samples=20)
+    def run_capacity_save(self):
+        # Signal from the mouse callback, leave 20% headroom for scheduling.
+        while not self.stop_io.is_set():
+            if not self._capacity_ready.wait(1):
+                continue
+            self._capacity_ready.clear()
+            with self._rec_lock:
+                if (not self.recording or self.max_rec_mouse <= 0 or
+                        len(self.rec_mouse) < self.max_rec_mouse * 4 // 5):
+                    continue
+                if self.autosave_step(min_samples=0):
+                    continue
+            self._capacity_ready.set()
+            self.stop_io.wait(5)
+
+    def run_autosave(self, interval, session):
+        while not self.stop_io.wait(max(15, interval)):
+            with self._rec_lock:
+                if not self.auto or session != self.rec_session:
+                    return
+                self.autosave_step(min_samples=20)
 
     def game_auto_step(self, proc_name=None, now=None):
+        with self._rec_lock:
+            result = self._game_auto_step(proc_name, now)
+            if result == "stopped":
+                self.stop_recording()
+                if self.rec_pending:
+                    return "save_failed"
+            return result
+
+    def _game_auto_step(self, proc_name, now):
         """Check foreground executable and start/stop recording by game whitelist."""
         now = time.perf_counter() if now is None else float(now)
         proc = get_foreground_process_name() if proc_name is None else str(proc_name or "")
-        do_stop = False
         with self.lock:
             self.fg_proc = proc
             cfg = dict(self.game_auto)
@@ -2552,10 +2681,7 @@ class Engine(object):
                 if self.game_auto_active:
                     self.game_auto_active = ""
                     if self.recording:
-                        self.recording = False
-                        do_stop = True
-                if do_stop:
-                    self.save_recording()
+                        return "stopped"
                 return "disabled"
             games = set(str(g).strip().lower() for g in (cfg.get("games") or []) if str(g).strip())
             matched = bool(proc) and (proc.lower() in games)
@@ -2567,8 +2693,9 @@ class Engine(object):
                     self._ga_match_since = now
                 if now - self._ga_match_since >= float(cfg.get("start_delay", 3)):
                     self._ga_match_since = None
+                    if not self.start_recording():
+                        return "save_failed"
                     self.game_auto_active = proc
-                    self.start_recording()
                     self.notice = "\u68c0\u6d4b\u5230\u6e38\u620f %s\uff0c\u5df2\u81ea\u52a8\u5f00\u59cb\u5f55\u5236" % proc
                     return "started"
                 return "watching"
@@ -2583,9 +2710,6 @@ class Engine(object):
                 if now - self._ga_leave_since >= float(cfg.get("stop_delay", 15)):
                     self.game_auto_active = ""
                     self._ga_leave_since = None
-                    self.recording = False
-                    self.save_recording()
-                    self.notice = "\u5df2\u79bb\u5f00\u6e38\u620f\uff0c\u81ea\u52a8\u4fdd\u5b58\u5f55\u5236"
                     return "stopped"
                 return "leaving"
             return "idle"
@@ -2762,6 +2886,8 @@ class Engine(object):
             shutil.rmtree(target)
         except Exception as exc:
             return False, "删除失败：%s" % exc
+        with self._rt_lock:
+            self._rt_window = None
         for cache in (self._wb_meta_cache, self._wb_mouse_cache, self._wb_analysis_cache):
             for k in list(cache):
                 kp = k[0] if isinstance(k, tuple) else k
@@ -2799,7 +2925,13 @@ class Engine(object):
             return {"ok": False, "error": "\u8bfb\u53d6\u5f55\u5236\u5931\u8d25\uff1a%s" % exc,
                     "base": base}
         mouse_p = os.path.join(os.path.dirname(wide), "mouse.csv")
+        try:
+            with io.open(os.path.join(os.path.dirname(wide), "meta.json"), encoding="utf-8") as f:
+                dropped = int(json.load(f).get("mouse_dropped", 0))
+        except (OSError, ValueError, TypeError, AttributeError):
+            dropped = 0
         return {"ok": True, "base": base, "stamp": manifest.get("stamp"),
+                "mouse_dropped": dropped,
                 "created": manifest.get("created"), "duration": round(dur, 3),
                 "samples": samples, "keys": keys,
                 "has_mouse": os.path.isfile(mouse_p),
@@ -3270,27 +3402,28 @@ class Engine(object):
         ts = []
         keys = []
         cols = []
-        with io.open(wide_path, encoding="utf-8") as f:
-            hdr = False
+        with open(wide_path, "rb") as f:
             for line in f:
-                if line.startswith("#"):
+                if line.startswith(b"#") or not line.strip():
                     continue
-                parts = line.strip().split(",")
-                if not hdr:
-                    hdr = True
-                    keys = [p for p in parts[2:] if p]
-                    cols = [[] for _ in keys]
+                keys = line.decode("utf-8-sig").strip().split(",")[2:]
+                cols = [[] for _ in keys]
+                break
+            if t0 is not None and t0 > 0:
+                self._seek_wide_before(f, f.tell(), os.fstat(f.fileno()).st_size, t0 - 1e-6)
+            for line in f:
+                if line.startswith(b"#") or not line.strip():
                     continue
+                parts = line.rstrip().split(b",")
                 t = float(parts[0])
-                if t0 is not None and t < float(t0) - 1e-6:
+                if t0 is not None and t < t0 - 1e-6:
                     continue
-                if t1 is not None and t > float(t1) + 1e-6:
+                if t1 is not None and t > t1 + 1e-6:
                     break
                 ts.append(t)
-                n_p = len(parts)
-                for ci in range(len(keys)):
-                    tok = parts[2 + ci] if 2 + ci < n_p else "0.00"
-                    cols[ci].append(0.0 if tok == "0.00" else float(tok))
+                for ci, col in enumerate(cols):
+                    tok = parts[2 + ci] if 2 + ci < len(parts) else b"0.00"
+                    col.append(0.0 if tok == b"0.00" else float(tok))
         return ts, keys, cols
 
     def _extract_lmb_clicks(self, wide_path, t0=None, t1=None):
@@ -3323,14 +3456,40 @@ class Engine(object):
             return None
         return pick
 
-    def _rt_eval_cfg(self, ts, cols, col_map, pair, clicks, base_sims, cfg, want_details=False):
+    def _rt_inputs(self, wide, t0, t1, baseline):
+        # Only one window is retained. Serialize RT work separately from HID.
+        sig = self._wb_file_sig(wide)
+        key = (wide, sig, self._wb_file_sig(os.path.join(os.path.dirname(wide), "mouse.csv")),
+               t0, t1, tuple(sorted(baseline.items())), self.full_mm)
+        if sig and self._rt_window and self._rt_window["key"] == key:
+            return self._rt_window
+        self._rt_window = None
+        ts, keys, cols = self._load_wide_table(wide, t0=t0, t1=t1)
+        win = dict(key=key, ts=ts, keys=keys, cols=cols, indices={}, profiles={}, bases={},
+                   clicks=self._extract_lmb_clicks(wide, t0=t0, t1=t1))
+        if sig and len(ts) * (len(keys) + 1) <= 2000000:
+            self._rt_window = win
+        return win
+
+    @staticmethod
+    def _rt_prepare(win, ci, baseline):
+        if ci not in win["bases"]:
+            ts, depths = win["ts"], win["cols"][ci]
+            ix = win["indices"][ci] = _rt_run_indices(depths)
+            win["bases"][ci] = _rt_simulate_key(ts, depths, baseline, False, ix)
+            win["profiles"][ci] = _rt_finger_profile(ts, depths)
+        return win["bases"][ci]
+
+    def _rt_eval_cfg(self, ts, cols, col_map, pair, clicks, base_sims, cfg,
+                     movement=None, indices=None):
         sims = {}
         total_segs = 0
         hold_drops = 0
         chatter = 0
         lead_vals = []
         for kn, ci in col_map.items():
-            sr = _rt_simulate_key(ts, cols[ci], cfg, want_details=want_details)
+            sr = (base_sims[kn] if cfg is None else
+                  _rt_simulate_key(ts, cols[ci], cfg, False, indices[ci] if indices else None))
             sims[kn] = sr
             total_segs += len(sr["segments"])
             hold_drops += len(sr["hold_drops"])
@@ -3349,7 +3508,11 @@ class Engine(object):
         else:
             st = {"count": 0, "clean_count": 0, "clean_pct": None, "overlap_count": 0,
                   "avg_overlap_ms": 0.0, "avg_gap_ms": 0.0, "events": []}
-        wasd_segs = [sims[k]["segments"] for k in ("W", "A", "S", "D") if k in sims]
+        # Hold other movement keys at the reference configuration when
+        # scoring a single group. A shot while holding W is not stationary.
+        movement = movement or {}
+        wasd_segs = [(sims.get(k) or movement[k])["segments"] for k in "WASD"
+                     if k in sims or k in movement]
         sh = _analyze_mouse_stillness(clicks, wasd_segs)
         avg_lead = round(sum(lead_vals) / len(lead_vals), 2) if lead_vals else 0.0
         summary = {
@@ -3368,7 +3531,7 @@ class Engine(object):
     def _rt_caveats(self, ts, cols, col_map):
         caveats = [
             "ROG Falchion Ace 75 HE 为单键流式上报 + run_hold 保持机制，双键重叠切换期间旧键抬起斜坡为保持值，重叠缩减属于保守下界参考。",
-            "单键按压、搭键毛刺、按住手抖及先松后按型急停均可基于真实 100 Hz 行程曲线精确仿真。",
+            "释放时刻为 100 Hz 采样间的线性插值估算。分组推荐仅计算达到基准触发行程的按键，其他移动键按基准计入开火静止率。",
         ]
         k_a = col_map.get("A")
         k_d = col_map.get("D")
@@ -3382,6 +3545,10 @@ class Engine(object):
         return caveats
 
     def wb_rt_sim(self, params=None):
+        with self._rt_lock:
+            return self._wb_rt_sim(params)
+
+    def _wb_rt_sim(self, params):
         params = params if isinstance(params, dict) else {}
         stamp = params.get("stamp")
         if stamp and self._safe_stamp(stamp) is None:
@@ -3396,7 +3563,10 @@ class Engine(object):
             t1 = float(t1) if t1 not in (None, "") else None
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid time window"}, 400
-        ts, keys, cols = self._load_wide_table(wide, t0=t0, t1=t1)
+        full_v = self.full_mm
+        base_cfg = _rt_normalize_cfg(params.get("baseline") or DEFAULT_BASELINE_CFG, full_mm=full_v)
+        win = self._rt_inputs(wide, t0, t1, base_cfg)
+        ts, keys, cols, clicks = win["ts"], win["keys"], win["cols"], win["clicks"]
         if not ts:
             return {"ok": False, "error": "empty recording"}, 400
         pick = self._rt_key_lookup(keys)
@@ -3413,13 +3583,11 @@ class Engine(object):
                 col_map[str(rk)] = ci
         if not col_map:
             col_map = {k: i for i, k in enumerate(keys[:6])}
-        full_v = self.full_mm
         cfg = _rt_normalize_cfg(params.get("cfg") or DEFAULT_RT_CFG, full_mm=full_v)
-        base_cfg = _rt_normalize_cfg(params.get("baseline") or DEFAULT_BASELINE_CFG, full_mm=full_v)
-        clicks = self._extract_lmb_clicks(wide, t0=t0, t1=t1)
-        base_sims = {kn: _rt_simulate_key(ts, cols[ci], base_cfg, want_details=False) for kn, ci in col_map.items()}
-        sim_sum, sim_res = self._rt_eval_cfg(ts, cols, col_map, pair, clicks, base_sims, cfg, want_details=False)
-        base_sum, _ = self._rt_eval_cfg(ts, cols, col_map, pair, clicks, base_sims, base_cfg, want_details=False)
+        base_sims = {kn: self._rt_prepare(win, ci, base_cfg) for kn, ci in col_map.items()}
+        sim_sum, sim_res = self._rt_eval_cfg(ts, cols, col_map, pair, clicks, base_sims, cfg,
+                                             indices=win["indices"])
+        base_sum, _ = self._rt_eval_cfg(ts, cols, col_map, pair, clicks, base_sims, None)
         tracks = {}
         profile = {}
         for kn, ci in col_map.items():
@@ -3429,7 +3597,7 @@ class Engine(object):
                 "base_segments": [[s["t0"], s["t1"]] for s in base_sims[kn]["segments"]],
                 "anomalies": anoms[:100],
             }
-            profile[kn] = _rt_finger_profile(ts, cols[ci])
+            profile[kn] = win["profiles"][ci]
         return {
             "ok": True,
             "stamp": manifest.get("stamp"),
@@ -3451,6 +3619,10 @@ class Engine(object):
         }, 200
 
     def wb_rt_recommend(self, params=None):
+        with self._rt_lock:
+            return self._wb_rt_recommend(params)
+
+    def _wb_rt_recommend(self, params):
         params = params if isinstance(params, dict) else {}
         stamp = params.get("stamp")
         if stamp and self._safe_stamp(stamp) is None:
@@ -3465,13 +3637,21 @@ class Engine(object):
             t1 = float(t1) if t1 not in (None, "") else None
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid time window"}, 400
-        ts, keys, cols = self._load_wide_table(wide, t0=t0, t1=t1)
+        full_v = self.full_mm
+        base_cfg = _rt_normalize_cfg(params.get("baseline") or DEFAULT_BASELINE_CFG, full_mm=full_v)
+        win = self._rt_inputs(wide, t0, t1, base_cfg)
+        ts, keys, cols, clicks = win["ts"], win["keys"], win["cols"], win["clicks"]
         if not ts:
             return {"ok": False, "error": "empty recording"}, 400
         pick = self._rt_key_lookup(keys)
-        full_v = self.full_mm
-        base_cfg = _rt_normalize_cfg(params.get("baseline") or DEFAULT_BASELINE_CFG, full_mm=full_v)
-        clicks = self._extract_lmb_clicks(wide, t0=t0, t1=t1)
+        if "recommendation" in win:
+            return win["recommendation"], 200
+
+        reference = {}
+        for kn in ("W", "A", "S", "D", "Shift", "Ctrl", "Space"):
+            ci = pick(kn)
+            if ci is not None and max(cols[ci]) >= base_cfg["act_mm"]:
+                reference[kn] = self._rt_prepare(win, ci, base_cfg)
 
         def _score(s, has_pair):
             lead_sc = max(0.0, min(100.0, (s["avg_release_lead_ms"] / 40.0) * 100.0))
@@ -3486,15 +3666,16 @@ class Engine(object):
             cmap = {}
             for gk in g_keys:
                 ci = pick(gk)
-                if ci is not None and (pair or max(cols[ci]) > 0.15):
+                if gk in reference and reference[gk]["segments"]:
                     cmap[gk] = ci
             if not cmap:
-                return {"keys": g_keys, "recommended": None, "profile": {}, "tiers": None}
-            prof = {kn: _rt_finger_profile(ts, cols[ci]) for kn, ci in cmap.items()}
+                return {"keys": [], "recommended": None, "profile": {}, "tiers": None, "presses": 0}
+            prof = {kn: win["profiles"][ci] for kn, ci in cmap.items()}
             rest_max = max((p["resting_p95"] for p in prof.values()), default=0.0)
             jit_max = max((p["hold_jitter_p95"] for p in prof.values()), default=0.0)
             top_dz = round(min(0.30, max(0.08, rest_max + 0.04)), 2)
-            base_sims = {kn: _rt_simulate_key(ts, cols[ci], base_cfg, want_details=False) for kn, ci in cmap.items()}
+            base_sims = {kn: reference[kn] for kn in cmap}
+            presses = sum(len(sr["segments"]) for sr in base_sims.values())
             has_pair = (len(pair) >= 2 and pair[0] in cmap and pair[1] in cmap)
             cands = []
             for act in (0.20, 0.40, 0.60, 0.80, 1.20):
@@ -3505,7 +3686,8 @@ class Engine(object):
                         "act_mm": act, "rt_up": rup, "rt_down": rup,
                         "top_dz": top_dz, "bottom_dz": 0.10, "continuous": True, "full_mm": full_v,
                     }, full_mm=full_v)
-                    sm, _ = self._rt_eval_cfg(ts, cols, cmap, pair, clicks, base_sims, cfg, want_details=False)
+                    sm, _ = self._rt_eval_cfg(ts, cols, cmap, pair, clicks, base_sims, cfg,
+                                              movement=reference, indices=win["indices"])
                     n_seg = max(1, sm["total_segments"])
                     err_cnt = sm["hold_drops"] + sm["chatter"]
                     r_err = err_cnt / float(n_seg)
@@ -3531,7 +3713,8 @@ class Engine(object):
                 "balanced": {
                     "label": "均衡档（推荐）", "cfg": bal_c["cfg"], "summary": bal_c["summary"],
                     "reason": ("当前录制下未找到零断触/零毛刺组合，已回退到稳健档参数"
-                               if not bal_pool else "当前录制下零断触/零毛刺且急停效率最优"),
+                               if not bal_pool else ("基于 %d 次切换综合评分" % bal_c["summary"]["strafe_count"]
+                                if bal_c["summary"]["strafe_count"] else "无有效急停切换，仅供单键参考")),
                     "fallback": not bal_pool,
                 },
                 "pro": {
@@ -3542,26 +3725,28 @@ class Engine(object):
                     "fallback": not pro_pool,
                 },
             }
-            return {"keys": list(cmap.keys()), "recommended": bal_c["cfg"], "profile": prof, "tiers": tiers}
+            return {"keys": list(cmap), "recommended": bal_c["cfg"], "profile": prof,
+                    "tiers": tiers, "presses": presses}
 
         g_ad = _search_group(["A", "D"], ("A", "D"))
         g_ws = _search_group(["W", "S"], ("W", "S"))
         g_ut = _search_group(["Shift", "Ctrl", "Space"], ())
-        main_tiers = g_ad.get("tiers") or g_ws.get("tiers") or g_ut.get("tiers")
-        if not main_tiers:
-            return {"ok": False, "error": "no matching keys in recording"}, 400
+        groups = {"ad": g_ad, "ws": g_ws, "util": g_ut}
+        eligible = [g for g in groups.values() if g["tiers"]]
+        if not eligible:
+            return {"ok": False, "error": "选区内没有达到基准触发行程的按键，请扩大选区或重新录制"}, 422
+        main = max(eligible, key=lambda g: bool(g["tiers"]["balanced"]["summary"]["strafe_count"]))
         caveat_cols = {gk: pick(gk) for gk in ("A", "D") if pick(gk) is not None}
-        return {
+        win["recommendation"] = {
             "ok": True,
             "stamp": manifest.get("stamp"),
-            "tiers": main_tiers,
-            "groups": {
-                "ad": {"keys": g_ad["keys"], "recommended": g_ad["recommended"], "profile": g_ad["profile"]},
-                "ws": {"keys": g_ws["keys"], "recommended": g_ws["recommended"], "profile": g_ws["profile"]},
-                "util": {"keys": g_ut["keys"], "recommended": g_ut["recommended"], "profile": g_ut["profile"]},
-            },
+            "tiers": main["tiers"],
+            "tier_keys": main["keys"],
+            "groups": {k: {field: g[field] for field in ("keys", "recommended", "profile", "presses")}
+                       for k, g in groups.items()},
             "caveats": self._rt_caveats(ts, cols, caveat_cols),
-        }, 200
+        }
+        return win["recommendation"], 200
 
     def _seek_wide_before(self, f, data_off, fsize, target_t):
         """Binary-search wide.csv to the start of a line shortly before `target_t`."""
@@ -4199,6 +4384,8 @@ class Engine(object):
         self._export_cancel.clear()
         if mode == "hud":
             argv = _base_kb_argv(out_path)
+            if fmt == "prores" and end - start >= 30:
+                argv.append("--pipe")
             if has_mouse:
                 argv += ["--mouse", mouse_csv, "--mouse-layout", mlay]
             elif mlay == "stage":
@@ -4210,6 +4397,8 @@ class Engine(object):
             if fmt == "png":
                 argv += ["--png-only", "--keep-frames"]
             final_out = (out_path + ".webm") if fmt == "webm" else ((out_path + ".mov") if fmt == "prores" else out_path)
+            if os.path.lexists(final_out):
+                return False, "导出目标已存在，请更换名称"
             with self.lock:
                 if self._export_cancel.is_set():
                     return False, "\u5df2\u53d6\u6d88"
@@ -4231,6 +4420,8 @@ class Engine(object):
         W, H = [int(x) for x in size.lower().split("x")]
         if mode == "composite":
             final_out = out_path + "_hud.mp4"
+            if os.path.lexists(final_out):
+                return False, "成片已存在，请更换导出名称"
             with self.lock:
                 if self._export_cancel.is_set():
                     return False, "\u5df2\u53d6\u6d88"
@@ -4240,7 +4431,7 @@ class Engine(object):
                                "eta": 0, "error": ""}
             def pump_comp():
                 import tempfile
-                tmp_png = tempfile.mkdtemp(prefix="dl-comp-")
+                tmp_png = tempfile.mkdtemp(prefix=".dl-comp-", dir=exports)
                 rc = 1
                 try:
                     argv = _base_kb_argv(tmp_png, "png") + ["--png-only", "--keep-frames"]
@@ -4254,7 +4445,12 @@ class Engine(object):
                         argv += ["--mouse-box", ms_box]
                     rc = self._run_subproc(argv, cwd=os.path.dirname(kb), pct_lo=0, pct_hi=68, label="渲染透明 HUD 序列")
                     if rc == 0 and not self._export_cancel.is_set():
-                        rc = self._composite_video_with_pngs(ff, vid["path"], v_start, v_dur, tmp_png, fps, final_out, W, H, speed, 68, 100)
+                        rc = self._composite_video_with_pngs(ff, vid["path"], v_start, v_dur, tmp_png, fps, os.path.join(tmp_png, "output.mp4"), W, H, speed, 68, 100)
+                        if rc == 0:
+                            rc = 1
+                            if not self._export_cancel.is_set():
+                                os.rename(os.path.join(tmp_png, "output.mp4"), final_out)
+                                rc = 0
                 finally:
                     for _ in range(4):
                         shutil.rmtree(tmp_png, ignore_errors=True)
@@ -4272,8 +4468,9 @@ class Engine(object):
         tdir_real = os.path.realpath(tdir)
         if os.path.commonpath([base_real, tdir_real]) != base_real or tdir_real == base_real:
             raise ValueError("invalid export output path")
-        if not os.path.isdir(tdir):
-            os.makedirs(tdir)
+        if os.path.lexists(tdir):
+            return False, "三轨目录已存在，请更换导出名称"
+        os.makedirs(tdir)
         ext_hud = ".webm" if fmt == "webm" else ".mov"
         use_fmt = "webm" if fmt == "webm" else "prores"
         with self.lock:
@@ -4599,6 +4796,8 @@ class Engine(object):
                 "binding": self.pending_label,
                 "bind_msg": self.bind_msg,
                 "recording": self.recording,
+                "rec_pending": self.rec_pending,
+                "mouse_dropped": self.mouse_rec_dropped,
                 "rec_n": len(self.rec),
                 "rec_dur": (max(0.0, round(time.perf_counter() - self.rec_t0, 1))
                             if (self.recording and self.rec_t0) else 0.0),
@@ -4629,7 +4828,7 @@ class Engine(object):
     def _sse_sig_locked(self):
         return (
             self._abs, self._mouse_abs, self.presses, self.mapping_gen,
-            self.recording, self.auto, self.mouse_hud_rev, self.kb_hud_rev,
+            self.recording, self.rec_pending, self.auto, self.mouse_hud_rev, self.kb_hud_rev,
             self.connected, self.pending_label, self.bind_msg, self.notice,
             self.game_auto_active, round(self.depth_rate, 1), round(self.event_rate, 1),
             self.mouse_uipi_fallback, self.hid_wake, self.hid_wake_msg,
@@ -4785,6 +4984,13 @@ def _log_exc(where):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def handle(self):
+        try:
+            super().handle()
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            # The browser can close a keep-alive socket between requests.
+            self.close_connection = True
 
     def log_message(self, fmt, *args):
         pass
@@ -5018,46 +5224,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        elif url.path in ("/rec/start", "/rec/stop", "/rec/clear"):
-            if url.path == "/rec/start":
-                ENGINE.start_recording()
-            else:
-                with ENGINE.lock:
-                    if url.path == "/rec/stop":
-                        ENGINE.recording = False
-                    else:
-                        ENGINE.rec = []
-                        ENGINE.rec_mouse = []
-                        ENGINE.rec_names = {}
-                        ENGINE.rec_t0 = None
-            if url.path == "/rec/stop":
-                ENGINE.save_recording()
-            body = b"ok"
-            self.send_response(200)
-            self.send_header("Content-Length", "2")
-            self.end_headers()
-            self.wfile.write(body)
-        elif url.path == "/auto":
-            q = parse_qs(url.query)
-            on = (q.get("on") or ["1"])[0] != "0"
-            if on:
-                ENGINE.auto = True
-                ENGINE.start_recording()
-                if not getattr(ENGINE, "_auto_started", False):
-                    ENGINE._auto_started = True
-                    t = threading.Thread(target=ENGINE.run_autosave, args=(120,))
-                    t.daemon = True
-                    t.start()
-                with ENGINE.lock:
-                    ENGINE.notice = "\u81ea\u52a8\u5f55\u5236\u4e2d\uff1a\u6bcf 2 \u5206\u949f\u81ea\u52a8\u5b58\u4e00\u6bb5"
-            else:
-                ENGINE.auto = False
-                ENGINE.stop_recording(save=True)
-            body = b"ok"
-            self.send_response(200)
-            self.send_header("Content-Length", "2")
-            self.end_headers()
-            self.wfile.write(body)
+        elif url.path in ("/rec/start", "/rec/stop", "/rec/clear", "/auto"):
+            obj, status = ENGINE.recording_command(url.path, parse_qs(url.query, keep_blank_values=True))
+            self._send_json(obj, status)
         elif url.path == "/quit":
             # authorization already happened in _handle(): POST + origin/token
             ok = ENGINE.request_quit(srv_ref[0], defer=True)
@@ -5316,7 +5485,11 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif url.path == "/reset":
-            with ENGINE.lock:
+            with ENGINE._rec_lock, ENGINE.lock:
+                if ENGINE.rec_pending:
+                    return self._send_json({"ok": False, "error": "请先重试保存录制"}, 409)
+                ENGINE.rec_path = ENGINE._last_segment = None
+                ENGINE.mouse_rec_dropped = 0
                 ENGINE.samples = []
                 ENGINE.rec = []
                 ENGINE.rec_mouse = []
@@ -5459,9 +5632,77 @@ def _layout_dicts():
     return [{"k": k, "r": r, "x": x, "w": w} for k, r, x, w in LAYOUT]
 
 
+# Both calibration dialogs use the exact session returned by the server.
+CALIBRATION_JS = r"""
+let calRun = null;
+async function calRequest(path) {
+  const r = await fetch(path, {method: 'POST', headers: {'X-Depth-Token': window.__token || ''}});
+  const j = await r.json();
+  if (!r.ok || !j.ok) throw new Error(j.error || '校准请求失败');
+  return j;
+}
+function cancelCalibration() {
+  if (!calRun) return;
+  const run = calRun;
+  calRun = null;
+  clearInterval(run.timer);
+  if (run.session && !run.stopping) {
+    calRequest('/rec/stop?session=' + encodeURIComponent(run.session)).catch(e => alert(e.message));
+  }
+}
+async function startCalibration(prefix) {
+  if (calRun) return;
+  const el = suffix => document.getElementById(prefix + suffix);
+  const btn = el('StartBtn');
+  const run = calRun = {};
+  btn.disabled = true;
+  btn.textContent = '录制中…';
+  try {
+    const j = await calRequest('/rec/start?cal=1');
+    run.session = j.session;
+    const stop = () => calRequest('/rec/stop?session=' + encodeURIComponent(run.session));
+    if (run !== calRun) { await stop(); return; }
+    const t0 = performance.now();
+    const tick = async () => {
+      const t = (performance.now() - t0) / 1000;
+      el('Timer').textContent = Math.max(0, Math.ceil(30 - t)) + 's';
+      el('Bar').style.width = Math.min(100, t / 30 * 100).toFixed(1) + '%';
+      el('Step').textContent = t < 5 ? '1/3 · 搭键静息测底噪' : t < 15 ? '2/3 · 稳态按住测手抖' : '3/3 · 实战急停开火';
+      el('Desc').textContent = t < 5 ? '手指自然放在 WASD 上，不要刻意用力。' :
+        t < 15 ? '分别按住 A、D、W 各约 3 秒到底。' : '做 10–15 次 A/D 左右急停并点击鼠标左键。';
+      if (t < 30) return;
+      clearInterval(run.timer);
+      run.stopping = true;
+      el('Step').textContent = '正在保存校准录制…';
+      try {
+        const result = await stop();
+        if (run !== calRun) return;
+        if (!result.stamp) throw new Error('没有保存校准录制');
+        location.href = '/wb?tab=rt&auto_rec=1&stamp=' + encodeURIComponent(result.stamp);
+      } catch (err) {
+        if (run === calRun) fail(err);
+      }
+    };
+    run.timer = setInterval(tick, 200);
+    tick();
+  } catch (err) {
+    if (run === calRun) fail(err);
+  }
+  function fail(err) {
+    calRun = null;
+    btn.disabled = false;
+    btn.textContent = '开始 30 秒校准';
+    el('Step').textContent = err.message;
+    el('Desc').textContent = '如有未保存数据，请在监测主页重试保存。';
+  }
+}
+"""
+
+
 def page_html():
     return (PAGE
             .replace("__LAYOUT__", json.dumps(_layout_dicts(), ensure_ascii=False))
+            .replace("__CALIBRATION__", CALIBRATION_JS)
             .replace("__THEME_JS__", COMMON_THEME_JS))
 
 
@@ -6009,9 +6250,16 @@ function quitApp() {
   });
 }
 function toggleAuto() {
-  api('/auto?on=' + (autoMode ? '0' : '1')).then(() => showTip(autoMode ? '已关闭自动录制' : '自动录制已开启：每 2 分钟存一段'));
+  const on = !autoMode;
+  api('/auto?on=' + (on ? '1' : '0')).then(r => r.json()).then(j => {
+    if (!j.ok) return alert(j.error);
+    showTip(on ? '自动录制已开启，每 2 分钟存一段' : '已关闭自动录制');
+  }).catch(() => alert('操作失败，请检查连接'));
 }
-function toggleRec() { api(rec.on ? '/rec/stop' : '/rec/start'); }
+function toggleRec() {
+  api(rec.on || rec.pending ? '/rec/stop' : '/rec/start').then(r => r.json())
+    .then(j => { if (!j.ok) alert(j.error); }).catch(() => alert('录制操作失败，请检查连接'));
+}
 function bigTip(html, ms) {
   const el = document.getElementById('bigtip');
   el.innerHTML = html;
@@ -6122,7 +6370,7 @@ es.onmessage = ev => {
     if (sp && document.activeElement !== sp) sp.value = String(ga.stop_delay != null ? ga.stop_delay : 15);
     if (stLbl) stLbl.textContent = m.game_auto_active ? ('录制 ' + m.game_auto_active) : (ga.enabled ? '监听中' : '已关闭');
   }
-  rec.on = !!m.recording; rec.n = m.rec_n || 0; rec.dur = m.rec_dur || 0;
+  rec.pending = !!m.rec_pending; rec.on = !!m.recording; rec.n = m.rec_n || 0; rec.dur = m.rec_dur || 0;
 };
 
 function fmt(v, unit) { return v === null || v === undefined ? '—' : (v + unit); }
@@ -6159,7 +6407,7 @@ function renderPanel() {
       rb.textContent = '■ 停止 ' + rec.dur.toFixed(1) + 's · ' + rec.n;
       rb.classList.add('on');
     } else {
-      rb.textContent = rec.n > 0 ? ('● 录制 (' + rec.n + ')') : '● 录制';
+      rb.textContent = rec.pending ? '重试保存' : rec.n > 0 ? ('● 录制 (' + rec.n + ')') : '● 录制';
       rb.classList.remove('on');
     }
   }
@@ -6391,50 +6639,19 @@ fitScope();
   </div>
 </div>
 <script>
-let rtCalIv = null;
+__CALIBRATION__
 function openRtCalModal() {
   const m = document.getElementById('rtCalModal');
   if (m) m.classList.add('on');
 }
 function closeRtCalModal() {
-  if (rtCalIv) { clearInterval(rtCalIv); rtCalIv = null; api('/rec/stop').catch(() => {}); }
+  cancelCalibration();
   const m = document.getElementById('rtCalModal');
   if (m) m.classList.remove('on');
   const btn = document.getElementById('rtCalStartBtn');
   if (btn) { btn.disabled = false; btn.textContent = '开始 30 秒校准'; }
 }
-function _calPhaseInfo(el) {
-  if (el < 5) return ['Step 1/3 · 0–5s 搭键静息测底噪', '按平时游戏姿势把手指自然放在 WASD 上放松，不要刻意用力按下。'];
-  if (el < 15) return ['Step 2/3 · 5–15s 稳态按住测手抖', '分别按住 A、D、W 各约 3 秒到底，同时正常小幅移动鼠标模拟瞄准。'];
-  return ['Step 3/3 · 15–30s 实战急停开火', '模拟靶场节奏做 10–15 次 A/D 左右急停并点击鼠标左键开火！'];
-}
-function startRtCal() {
-  const btn = document.getElementById('rtCalStartBtn');
-  if (btn) { btn.disabled = true; btn.textContent = '录制中…'; }
-  api('/rec/start').then(() => {
-    const t0 = Date.now();
-    if (rtCalIv) clearInterval(rtCalIv);
-    const tick = () => {
-      const el = (Date.now() - t0) / 1000;
-      const rem = Math.max(0, Math.ceil(30 - el));
-      const [st, dc] = _calPhaseInfo(el);
-      document.getElementById('rtCalTimer').textContent = rem + 's';
-      document.getElementById('rtCalStep').textContent = st;
-      document.getElementById('rtCalDesc').textContent = dc;
-      document.getElementById('rtCalBar').style.width = Math.min(100, el / 30 * 100).toFixed(1) + '%';
-      if (el >= 30) {
-        clearInterval(rtCalIv); rtCalIv = null;
-        document.getElementById('rtCalStep').textContent = '正在保存校准录制并跳转工作台…';
-        api('/rec/stop').then(() => fetch('/wb/list')).then(r => r.json()).then(j => {
-          const stamp = (j && j.items && j.items.length) ? j.items[0].stamp : '';
-          location.href = '/wb?tab=rt&auto_rec=1' + (stamp ? ('&stamp=' + encodeURIComponent(stamp)) : '');
-        }).catch(() => { location.href = '/wb?tab=rt&auto_rec=1'; });
-      }
-    };
-    tick();
-    rtCalIv = setInterval(tick, 200);
-  }).catch(() => { if (btn) { btn.disabled = false; btn.textContent = '开始 30 秒校准'; } });
-}
+function startRtCal() { startCalibration('rtCal'); }
 </script>
 </body></html>
 """
@@ -8010,6 +8227,7 @@ def workbench_html():
   <button type="button" onclick="loadList(currentStamp)">刷新</button>
   <span class="pill">时长<b id="r_dur" class="num">—</b></span>
   <span class="pill">采样<b id="r_n" class="num">—</b></span>
+  <span id="r_dropped" style="color:#fda4af"></span>
   <span id="r_stamp" style="display:none"></span>
   <span style="flex:1"></span>
   <a class="nav" href="/">← 返回监测</a>
@@ -8251,7 +8469,7 @@ def workbench_html():
           </div>
         </div>
         <div class="row">
-          <label class="kchip" style="margin:0"><input id="rtSelOnly" type="checkbox" onchange="runRtSim()">仅当前选区</label>
+          <label class="kchip" style="margin:0"><input id="rtSelOnly" type="checkbox" onchange="invalidateRt(); runRtSim()">仅当前选区</label>
           <button id="rtCopyBtn" type="button" onclick="copyRtSummary()">复制参数摘要</button>
         </div>
       </div>
@@ -8749,6 +8967,10 @@ function setSel(a, b, skipInputs) {
   const dur = (data && data.ok) ? data.duration : Math.max(a, b, 0);
   const lo = Math.max(0, Math.min(dur, Math.min(a, b)));
   const hi = Math.max(0, Math.min(dur, Math.max(a, b)));
+  if ((lo !== sel[0] || hi !== sel[1]) && document.getElementById('rtSelOnly').checked) {
+    invalidateRt();
+    if (diagTab === 'rt') onRtSlider();
+  }
   sel = [lo, hi];
   if (!skipInputs) {
     document.getElementById('sel_start').value = fmt(sel[0]);
@@ -9323,7 +9545,9 @@ function deleteRecording(stamp) {
 }
 
 function loadList(preferredStamp) {
+  const generation = ++historySeq;
   fetch('/wb/list').then(r => r.json()).then(j => {
+    if (generation !== historySeq) return;
     historyItems = (j && j.ok && j.items) ? j.items : [];
     const exists = s => historyItems.some(it => it.stamp === s);
     if (preferredStamp && exists(preferredStamp)) currentStamp = preferredStamp;
@@ -9331,22 +9555,24 @@ function loadList(preferredStamp) {
     else currentStamp = historyItems.length ? historyItems[0].stamp : '';
     renderHistoryUI();
     load(currentStamp);
-  }).catch(() => { load(currentStamp); });
+  }).catch(() => { if (generation === historySeq) load(currentStamp); });
 }
 
 function load(stamp) {
   if (playing) togglePlay();
   detailData = null;
   playData = null;
-  rtSimData = null;
-  rtRecData = null;
+  const generation = ++loadSeq;
+  invalidateRt();
   lodReqId++;
   playLodReqId++;
   playLodInflight = false;
   playLodTargetEnd = -1;
   const qs = stamp ? ('?stamp=' + encodeURIComponent(stamp)) : '';
   fetch('/wb/info' + qs).then(r => r.json()).then(j => {
+    if (generation !== loadSeq) return;
     info = j;
+    document.getElementById('r_dropped').textContent = j.mouse_dropped ? '鼠标记录不完整，缺失 ' + j.mouse_dropped + ' 条' : '';
     if (!j.ok) {
       document.getElementById('r_stamp').textContent = '—';
       document.getElementById('r_dur').textContent = '—';
@@ -9364,6 +9590,7 @@ function load(stamp) {
     renderKeyChips();
     const sq = '?step=0.02' + (currentStamp ? ('&stamp=' + encodeURIComponent(currentStamp)) : '');
     fetch('/wb/series' + sq).then(r => r.json()).then(k => {
+      if (generation !== loadSeq) return;
       data = k;
       if (k.ok) {
         view = [0, k.duration];
@@ -9387,6 +9614,11 @@ function load(stamp) {
       buildPreviewKb();
       draw(true);
       loadAnalysis();
+      if (k.ok && diagTab === 'rt') onRtSlider();
+      if (k.ok && _uqp.get('auto_rec') === '1' && currentStamp === _uqp.get('stamp')) {
+        _uqp.delete('auto_rec');
+        runRtRecommend();
+      }
     });
   });
 }
@@ -9415,7 +9647,18 @@ function selectHighlight(t0, t1) {
   renderPreviewAt(a);
 }
 
-let diagTab = 'diag', rtSimData = null, rtRecData = null, rtSimTimer = null, wbCalIv = null;
+let rtSimSeq = 0, rtRecSeq = 0, historySeq = 0, loadSeq = 0;
+function invalidateRt() {
+  ++rtSimSeq;
+  ++rtRecSeq;
+  clearTimeout(rtSimTimer);
+  rtSimData = rtRecData = null;
+  const btn = document.getElementById('rtRecBtn');
+  if (btn) btn.textContent = '一键生成我的 RT 推荐';
+  renderRtSim();
+  renderRtRecommend();
+}
+let diagTab = 'diag', rtSimData = null, rtRecData = null, rtSimTimer = null;
 
 function switchDiagTab(tab) {
   diagTab = (tab === 'rt') ? 'rt' : 'diag';
@@ -9464,6 +9707,7 @@ function setRtPreset(act, up, dn, topDz, botDz, cont) {
 }
 
 function onRtSlider() {
+  ++rtSimSeq;
   syncRtLabels();
   clearTimeout(rtSimTimer);
   rtSimTimer = setTimeout(runRtSim, 120);
@@ -9477,6 +9721,8 @@ function rtWindow() {
 
 function runRtSim() {
   if (!currentStamp) return;
+  const seq = ++rtSimSeq;
+  clearTimeout(rtSimTimer);
   syncRtLabels();
   const win = rtWindow();
   const payload = {
@@ -9491,6 +9737,7 @@ function runRtSim() {
     method: 'POST', headers: { 'X-Depth-Token': window.__token || '' },
     body: JSON.stringify(payload)
   }).then(r => r.json()).then(j => {
+    if (seq !== rtSimSeq || payload.stamp !== currentStamp) return;
     rtSimData = j;
     renderRtSim();
     draw(true);
@@ -9603,6 +9850,7 @@ function _setDelta(id, val, unit, goodPos) {
 function renderRtSim() {
   const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   if (!rtSimData || !rtSimData.ok) {
+    for (const id of ['rtKpiCleanD','rtKpiCleanS','rtKpiOvD','rtKpiOvS','rtKpiStillD','rtKpiStillS','rtKpiRiskS','rtAnomList','rtCaveats']) setTxt(id, '');
     setTxt('rtKpiClean', '—'); setTxt('rtKpiOv', '—'); setTxt('rtKpiStill', '—'); setTxt('rtKpiRisk', '—');
     return;
   }
@@ -9637,6 +9885,7 @@ function renderRtSim() {
 
 function runRtRecommend() {
   if (!currentStamp) return;
+  const seq = ++rtRecSeq, stamp = currentStamp;
   const btn = document.getElementById('rtRecBtn');
   if (btn) btn.textContent = '扫描 30 组参数中…';
   const win = rtWindow();
@@ -9644,16 +9893,27 @@ function runRtRecommend() {
     method: 'POST', headers: { 'X-Depth-Token': window.__token || '' },
     body: JSON.stringify({ stamp: currentStamp, t0: win.t0, t1: win.t1 })
   }).then(r => r.json()).then(j => {
+    if (seq !== rtRecSeq || stamp !== currentStamp) return;
     if (btn) btn.textContent = '一键生成我的 RT 推荐';
     rtRecData = j;
     renderRtRecommend();
     if (j && j.ok && j.tiers && j.tiers.balanced) applyRtCfg(j.tiers.balanced.cfg);
-  }).catch(() => { if (btn) btn.textContent = '一键生成我的 RT 推荐'; });
+  }).catch(() => {
+    if (seq !== rtRecSeq) return;
+    rtRecData = {ok:false, error:'推荐失败，请检查连接后重试'};
+    renderRtRecommend();
+    if (btn) btn.textContent = '一键生成我的 RT 推荐';
+  });
 }
 
 function renderRtRecommend() {
   const box = document.getElementById('rtTierCards'), gb = document.getElementById('rtGroupBody');
-  if (!rtRecData || !rtRecData.ok) return;
+  if (!rtRecData || !rtRecData.ok) {
+    window.__rtTiers = {};
+    if (box) box.textContent = (rtRecData && rtRecData.error) || '';
+    if (gb) gb.textContent = '';
+    return;
+  }
   window.__rtTiers = rtRecData.tiers || {};
   if (box) {
     const order = [['safe', ''], ['balanced', ' bal'], ['pro', '']];
@@ -9661,7 +9921,7 @@ function renderRtRecommend() {
       const t = (rtRecData.tiers || {})[k];
       if (!t) return '';
       const c = t.cfg, sm = t.summary || {};
-      return '<div class="rt-tier' + cls + '"><div class="row" style="justify-content:space-between"><b>' + t.label + '</b><span class="num" style="color:#7dd3fc">' + c.act_mm + ' / ' + c.rt_up + 'mm</span></div>' +
+      return '<div class="rt-tier' + cls + '"><div class="row" style="justify-content:space-between"><b>' + rtRecData.tier_keys.join('/') + ' · ' + t.label + '</b><span class="num" style="color:#7dd3fc">' + c.act_mm + ' / ' + c.rt_up + 'mm</span></div>' +
         '<div class="sub">' + t.reason + (t.warning ? ('<br><span style="color:#fda4af">' + t.warning + '</span>') : '') + '</div>' +
         '<div class="num" style="font-size:12px">干净急停 ' + (sm.clean_pct || 0).toFixed(1) + '% · 提前松手 +' + (sm.avg_release_lead_ms || 0).toFixed(1) + 'ms · 风险 ' + ((sm.hold_drops || 0) + (sm.chatter || 0)) + '</div>' +
         '<button type="button" class="' + (k === 'balanced' ? 'primary' : '') + '" onclick="applyRtCfg(window.__rtTiers[\'' + k + '\'].cfg)">载入沙盒验证</button></div>';
@@ -9671,12 +9931,12 @@ function renderRtRecommend() {
     const gNames = [['ad', 'A/D 急停'], ['ws', 'W/S 移动'], ['util', '功能键']];
     gb.innerHTML = gNames.map(([gk, gl]) => {
       const g = (rtRecData.groups || {})[gk];
-      if (!g || !g.recommended) return '<tr><td>' + gl + '</td><td colspan="3" class="sub">无有效按键</td></tr>';
+      if (!g || !g.recommended) return '<tr><td>' + gl + '</td><td colspan="3" class="sub">无基准触发记录</td></tr>';
       const c = g.recommended;
       const ps = Object.values(g.profile || {});
       const r95 = Math.max(0, ...ps.map(x => x.resting_p95 || 0)).toFixed(2);
       const j95 = Math.max(0, ...ps.map(x => x.hold_jitter_p95 || 0)).toFixed(2);
-      return '<tr><td><b>' + gl + '</b></td><td class="num">' + (g.keys || []).join(' ') + '</td><td class="num">' + c.act_mm + ' / ' + c.rt_up + ' / dz ' + c.top_dz + '</td><td class="num">' + r95 + ' / ' + j95 + ' mm</td></tr>';
+      return '<tr><td><b>' + gl + '</b></td><td class="num">' + (g.keys || []).join(' ') + ' · ' + g.presses + ' 次</td><td class="num">' + c.act_mm + ' / ' + c.rt_up + ' / dz ' + c.top_dz + '</td><td class="num">' + r95 + ' / ' + j95 + ' mm</td></tr>';
     }).join('');
   }
   const cav = document.getElementById('rtCaveats');
@@ -9700,44 +9960,12 @@ function copyRtSummary() {
 
 function openWbCalModal() { const m = document.getElementById('wbCalModal'); if (m) m.classList.add('on'); }
 function closeWbCalModal() {
-  if (wbCalIv) { clearInterval(wbCalIv); wbCalIv = null; fetch('/rec/stop', { method: 'POST', headers: { 'X-Depth-Token': window.__token || '' } }).catch(() => {}); }
+  cancelCalibration();
   const m = document.getElementById('wbCalModal'); if (m) m.classList.remove('on');
   const b = document.getElementById('wbCalStartBtn'); if (b) { b.disabled = false; b.textContent = '开始 30 秒校准'; }
 }
-function startWbCal() {
-  const b = document.getElementById('wbCalStartBtn'); if (b) { b.disabled = true; b.textContent = '录制中…'; }
-  fetch('/rec/start', { method: 'POST', headers: { 'X-Depth-Token': window.__token || '' } }).then(() => {
-    const t0 = Date.now();
-    if (wbCalIv) clearInterval(wbCalIv);
-    const tick = () => {
-      const el = (Date.now() - t0) / 1000;
-      document.getElementById('wbCalTimer').textContent = Math.max(0, Math.ceil(30 - el)) + 's';
-      document.getElementById('wbCalBar').style.width = Math.min(100, el / 30 * 100).toFixed(1) + '%';
-      const [st, dc] = el < 5 ? ['Step 1/3 · 0–5s 静息搭键测底噪', '自然放手在 WASD 上放松，勿用力按下。'] : (el < 15 ? ['Step 2/3 · 5–15s 稳态按住测手抖', '分别按住 A、D、W 各约 3 秒到底。'] : ['Step 3/3 · 15–30s 实战急停开火', '做 10–15 次 A/D 急停并点左键开火！']);
-      document.getElementById('wbCalStep').textContent = st;
-      document.getElementById('wbCalDesc').textContent = dc;
-      if (el >= 30) {
-        clearInterval(wbCalIv); wbCalIv = null;
-        fetch('/rec/stop', { method: 'POST', headers: { 'X-Depth-Token': window.__token || '' } }).then(() => {
-          closeWbCalModal();
-          // pick the recording that was just saved (newest) before auto-recommending
-          fetch('/wb/list').then(r => r.json()).then(j => {
-            const items = (j && j.items) || [];
-            if (items.length) currentStamp = items[0].stamp;
-            loadList(currentStamp);
-            switchDiagTab('rt');
-            setTimeout(runRtRecommend, 800);
-          }).catch(() => {
-            loadList();
-            switchDiagTab('rt');
-            setTimeout(runRtRecommend, 800);
-          });
-        });
-      }
-    };
-    tick(); wbCalIv = setInterval(tick, 200);
-  });
-}
+__CALIBRATION__
+function startWbCal() { startCalibration('wbCal'); }
 
 function _rrect(c, x, y, w, h, r) {
   c.beginPath();
@@ -10195,7 +10423,7 @@ function bindVideoEvents() {
   });
 }
 
-fetch('/snapshot').then(r => r.json()).then(j => {
+const wbReady = fetch('/snapshot').then(r => r.json()).then(j => {
   window.__token = j.token || '';
   if (j.full_mm) onWbFullChange(j.full_mm);
   if (j.theme && FILL_PRESETS[j.theme]) {
@@ -10236,16 +10464,19 @@ if (window.ResizeObserver) {
 initHudDrag();
 bindVideoEvents();
 buildPreviewKb();
-  loadList(currentStamp);
-  const _uqp = new URLSearchParams(location.search);
+const _uqp = new URLSearchParams(location.search);
+wbReady.finally(() => {
   if (_uqp.get('tab') === 'rt') switchDiagTab('rt');
-  if (_uqp.get('auto_rec') === '1') setTimeout(() => { if (!rtRecData) runRtRecommend(); }, 600);
+  loadList(currentStamp);
+});
+
   fetch('/wb/video/info').then(r => r.json()).then(j => {
     if (j && j.stage) stageCfg = j.stage;
   }).catch(() => {});
   fit();
 </script></body></html>"""
             .replace("__LAYOUT__", json.dumps(_layout_dicts(), ensure_ascii=False))
+            .replace("__CALIBRATION__", CALIBRATION_JS)
             .replace("__THEME_JS__", COMMON_THEME_JS))
 
 
@@ -10315,14 +10546,11 @@ def main():
         t.start()
 
     if args.auto:
-        ENGINE.auto = True
         ENGINE.start_recording()
-        t = threading.Thread(target=ENGINE.run_autosave, args=(120,))
-        t.daemon = True
-        t.start()
+        ENGINE.enable_auto()
 
     if not args.demo:
-        for fn in (ENGINE.run_hold, ENGINE.run_game_auto):
+        for fn in (ENGINE.run_hold, ENGINE.run_game_auto, ENGINE.run_capacity_save):
             th = threading.Thread(target=fn)
             th.daemon = True
             th.start()
@@ -10340,7 +10568,13 @@ def main():
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        pass
+        while not ENGINE.request_quit(None):
+            print("Recording not saved. Retry via the page or Ctrl+C.", flush=True)
+            try:
+                srv.serve_forever()
+                break
+            except KeyboardInterrupt:
+                continue
     finally:
         ENGINE.shutdown_app(srv)
         if tp_ok:

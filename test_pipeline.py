@@ -8,6 +8,8 @@ rendered frames come out.  Run with Python + Pillow (plus ffmpeg & node for medi
 """
 
 import csv
+import urllib.error
+from unittest.mock import patch
 import importlib.util
 import io
 import json
@@ -286,7 +288,7 @@ def _render_cli(csv_path, out_dir, jobs):
     return subprocess.run([sys.executable, os.path.join(here, "kb-frames.py"), csv_path,
                            "--png-only", "--jobs", str(jobs), "--fps", "30",
                            "--size", "320x240", "--keys", "W", "A", "S", "D", "LAlt", "Space",
-                           "-o", out_dir], capture_output=True, text=True)
+                           "-o", out_dir], capture_output=True, text=True, errors="replace")
 
 
 def t_render_alpha_and_multiprocess_match():
@@ -1041,6 +1043,7 @@ def t_mouse_memory_cap_and_mouse_only_and_integrity():
     stamp = os.path.basename(os.path.dirname(out))
     info = e.wb_info(stamp)
     assert info["ok"] and info["has_mouse"] is True and info["keys"] == [], info
+    assert info["mouse_dropped"] == e.mouse_rec_dropped > 0
     ser = e.wb_series(step=0.02, stamp=stamp)
     assert ser["ok"] and ser["keys"] == [] and ser["mouse"] and len(ser["t"]) > 5, ser
 
@@ -1162,7 +1165,7 @@ def t_kb_frames_mouse_overlay_and_webm():
             r = subprocess.run([sys.executable, kb, wide, "--mouse", mouse, "--mouse-layout", mlay,
                                 "--layout", "hud", "--fps", "20", "--size", "640x360",
                                 "--jobs", "1", "--png-only", "-o", out_dir],
-                               capture_output=True, text=True)
+                               capture_output=True, text=True, errors="replace")
             assert r.returncode == 0, r.stdout + r.stderr
             frames = sorted(glob.glob(os.path.join(out_dir, "*.png")))
             assert len(frames) >= 8, len(frames)
@@ -1177,11 +1180,11 @@ def t_kb_frames_mouse_overlay_and_webm():
             r = subprocess.run([sys.executable, kb, wide, "--mouse", mouse, "--mouse-layout", "side",
                                 "--layout", "hud", "--fps", "20", "--size", "640x360",
                                 "--jobs", "1", "--format", "webm", "-o", out_base],
-                               capture_output=True, text=True)
+                               capture_output=True, text=True, errors="replace")
             assert r.returncode == 0, r.stdout + r.stderr
             webm_path = out_base + ".webm"
             assert os.path.isfile(webm_path) and os.path.getsize(webm_path) > 1000, webm_path
-            ff = subprocess.run(["ffmpeg", "-c:v", "libvpx-vp9", "-i", webm_path], capture_output=True, text=True)
+            ff = subprocess.run(["ffmpeg", "-c:v", "libvpx-vp9", "-i", webm_path], capture_output=True, text=True, errors="replace")
             info_s = (ff.stderr or "").lower()
             assert "vp9" in info_s and ("alpha_mode" in info_s or "yuva420p" in info_s), ff.stderr
 
@@ -1189,7 +1192,7 @@ def t_kb_frames_mouse_overlay_and_webm():
         viz_out = os.path.join(tmp, "viz.html")
         rv = subprocess.run([sys.executable, os.path.join(here, "kb-viz.py"),
                              os.path.join(here, "sample", "sample-wide.csv"), "-o", viz_out],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, errors="replace")
         assert rv.returncode == 0 and os.path.isfile(viz_out) and os.path.getsize(viz_out) > 2000, rv.stderr
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -2311,9 +2314,183 @@ def t_m4_m5_rt_api_and_ui_contract():
         shutil.rmtree(rdir, ignore_errors=True)
 
 
+def t_export_guard():
+    kf = load("frames", os.path.join(HERE, "kb-frames.py"))
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.path.join(tmp, "frames")
+        os.mkdir(target)
+        marker = os.path.join(target, "keep.txt")
+        with open(marker, "wb") as f:
+            f.write(b"preserve")
+        argv = ["kb-frames.py", os.path.join(HERE, "sample", "sample-wide.csv"),
+                "-o", target, "--jobs", "1", "--end", "0.01"]
+        with patch.object(sys, "argv", argv + ["--png-only"]), patch.object(kf.shutil, "rmtree") as rm:
+            assert kf.main() == 2
+            rm.assert_not_called()
+        with patch.object(sys, "argv", argv), patch.object(kf, "encode_segments", return_value=5):
+            assert kf.main() != 0 and not os.path.exists(target + ".mov")
+        with open(target + ".mov", "wb") as f:
+            f.write(b"old")
+        with patch.object(sys, "argv", argv):
+            assert kf.main() == 2
+        with open(marker, "rb") as f:
+            assert f.read() == b"preserve"
+        with open(target + ".mov", "rb") as f:
+            assert f.read() == b"old"
+
+
+def t_recording_retry_and_idle():
+    e = dl.Engine()
+    e.start_recording()
+    e.on_mouse(1, 0)
+    e.last_client = 0
+    with patch.object(e, "save_recording", return_value=None) as save:
+        assert not e.request_quit(None) and not e.request_quit(None)
+        assert save.call_count == 2 and e.rec_pending
+        assert not e.start_recording() and len(e.rec_mouse) == 1
+        # Simulate two timer iterations without leaving an idle thread running.
+        with patch.object(dl.time, "sleep", side_effect=[None, StopIteration]):
+            try:
+                e.run_idle_exit(1, None)
+            except StopIteration:
+                pass
+        assert not e.stop_io.is_set()
+    path = e.stop_recording()
+    assert path and not e.rec_pending and e.stop_recording() == path
+    assert e.request_quit(None)
+
+
+def t_recording_calibration_session():
+    dl.ENGINE = e = dl.Engine()
+    srv, port = start_server()
+    def post(path, status=200):
+        try:
+            code, body = api(port, path)
+        except urllib.error.HTTPError as exc:
+            code, body = exc.code, exc.read()
+        assert code == status, (path, code, body)
+        return json.loads(body)
+    try:
+        first = post("/rec/start")["session"]
+        e.on_depth(time.perf_counter(), 31, 2.0)
+        e.on_mouse(1, 0)
+        assert post("/rec/start")["session"] == first
+        post("/rec/start?cal=1", 409)
+        assert len(e.rec) == len(e.rec_mouse) == 1
+        with patch.object(e, "save_recording", return_value=None):
+            post("/rec/stop", 409)
+            post("/rec/start", 409)
+        saved = post("/rec/stop")["stamp"]
+        session = post("/rec/start?cal=1")["session"]
+        post("/rec/stop?session=" + first, 409)
+        assert e.recording
+        post("/rec/stop?session=" + session, 422)
+        session = post("/rec/start?cal=1")["session"]
+        e.on_depth(time.perf_counter(), 31, 1.5)
+        stamp = post("/rec/stop?session=" + session)["stamp"]
+        assert stamp and stamp != saved and stamp == e.wb_manifest()[0]["stamp"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def t_rt_interpolation_and_runs():
+    for ts, depths in (([0, .01, .02], [0, 3.5, 0]), ([0, .01, .015, .02], [0, 3.5, 1.75, 0])):
+        actual = dl._rt_simulate_key(ts, depths, dl.DEFAULT_RT_CFG)["segments"][0]["t1"]
+        assert abs(actual - .010857) < .0001, actual
+    import random
+    rng = random.Random(42)
+    depths = [x for _ in range(150) for x in [rng.choice([0, .05, .4, 1.2, 3.5])] * rng.randint(1, 20)]
+    ts = [i * .01 for i in range(len(depths))]
+    ix = dl._rt_run_indices(depths)
+    assert ix is not None
+    for cfg in (dl.DEFAULT_RT_CFG, dl.DEFAULT_BASELINE_CFG, {"continuous": False}, {"bottom_dz": .5}):
+        assert dl._rt_simulate_key(ts, depths, cfg, False) == dl._rt_simulate_key(ts, depths, cfg, False, ix)
+
+
+def t_rt_windows_and_cache():
+    e = dl.Engine()
+    stamp = "20261129-062000-test"
+    root = os.path.join(dl.recordings_dir(), stamp)
+    os.makedirs(root)
+    with open(os.path.join(root, "wide.csv"), "w") as f:
+        f.write("t_s,wall,A,D,W\n")
+        for i in range(3000):
+            f.write("%.3f,x,%d,0,%d\n" % (i / 100, 3 if 20 < i < 60 else 0, 3 if 2510 < i < 2590 else 0))
+    params = dict(stamp=stamp, t0=25, t1=26)
+    with patch.object(e, "_load_wide_table", wraps=e._load_wide_table) as read:
+        rec, code = e.wb_rt_recommend(params)
+        assert code == 200 and rec["groups"]["ad"]["recommended"] is None
+        assert rec["tier_keys"] == ["W"] and rec["groups"]["ws"]["presses"] == 1
+        assert e.wb_rt_sim(params)[0]["tracks"]["W"]["sim_segments"]
+        assert len(e._rt_window["ts"]) == 101
+        assert e.wb_rt_recommend(params)[0] == rec and read.call_count == 1
+        assert e.wb_rt_recommend(dict(params, t0=5, t1=6))[1] == 422
+        assert e.wb_rt_recommend({"stamp": stamp})[1] == 200
+        with open(os.path.join(root, "mouse.csv"), "w") as f:
+            f.write("t_s,dx,dy,btn,wheel\n25.3,0,0,1,0\n")
+        updated = e.wb_rt_recommend({"stamp": stamp})[0]["tiers"]["balanced"]["summary"]
+        assert updated["shots"] == 1 and updated["still_pct"] == 0 and read.call_count == 4
+
+
+def t_csv_hold_schema():
+    kf = load("frames", os.path.join(HERE, "kb-frames.py"))
+    rows = "t_s,wall,A,D\n0,x,3.50,0.00\n0.01,x,0.00,3.50\n0.02,x,0.00,3.50\n"
+    for head, val in [("# tool=depth-live  schema_version=2  hold_emitted=1\n", 0), ("", 3.5)]:
+        with patch("builtins.open", return_value=io.StringIO(head + rows)):
+            assert kf.load_csv("wide.csv")[0]["A"][1] == (.01, val)
+
+
+def t_prores_pipe():
+    import shutil, subprocess
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        prefix = os.path.join(tmp, "prores-test")
+        os.mkdir(prefix + "-seg")
+        for mode in ("pipe", "png"):
+            target = prefix if mode == "pipe" else prefix + "-standard"
+            cmd = [sys.executable, os.path.join(HERE, "kb-frames.py"),
+                   os.path.join(HERE, "sample", "sample-wide.csv"), "--jobs", "2",
+                   "--fps", "30", "--end", "1.5", "--size", "320x240", "-o", target]
+            proc = subprocess.run(cmd + (["--pipe"] if mode == "pipe" else []),
+                                  capture_output=True, text=True, errors="replace", timeout=60)
+            assert proc.returncode == 0, (proc.stdout, proc.stderr)
+            info = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                            "-show_entries", "stream=pix_fmt,nb_frames", "-of", "json",
+                                            target + ".mov"])
+            stream = json.loads(info)["streams"][0]
+            assert stream["pix_fmt"].startswith("yuva") and int(stream["nb_frames"]) == 46, stream
+            assert not os.path.exists(target)
+        assert os.path.isdir(prefix + "-seg")
+
+
+def t_mouse_segment_headroom():
+    e = dl.Engine()
+    e.max_rec_mouse = 100
+    e.start_recording()
+    for _ in range(80):
+        e.on_mouse(1, 0)
+    assert e._capacity_ready.is_set()
+    worker = threading.Thread(target=e.run_capacity_save, daemon=True)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not e._last_segment and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert e._last_segment and e.recording and not e.rec_mouse
+        m = e.wb_manifest()[0]
+        assert m["mouse_samples"] == 80 and m["mouse_dropped"] == 0
+        assert e.stop_recording() == e._last_segment
+    finally:
+        e.stop_io.set()
+        e._capacity_ready.set()
+        worker.join(2)
+
+
 def main():
     print("depth monitor user-workflow gate tests")
-    for name, fn in [
+    gates = [
         # 1. 主监测页 / 实时行程、RT/SOCD、改绑与设置持久化、关页自动退出
         ("HID auto-wake protocol + control interface select", t_hid_auto_wake_protocol),
         ("RT release preserves true travel", t_rt_release_preserves_true_travel),
@@ -2350,8 +2527,24 @@ def main():
         ("single instance guard", t_single_instance_guard),
         ("quit protection (token + 409 on save fail)", t_quit_http_409_when_save_fails),
         ("local origin/host security guard", t_cross_origin_state_change_rejected),
-    ]:
+        ("export preserves existing files", t_export_guard),
+        ("repeated failed quit + retry + idle", t_recording_retry_and_idle),
+        ("recording sessions + calibration HTTP", t_recording_calibration_session),
+        ("RT multiple crossings + flat-run parity", t_rt_interpolation_and_runs),
+        ("RT group activity, windows + cache", t_rt_windows_and_cache),
+        ("CSV schema-aware hold", t_csv_hold_schema),
+        ("mouse capacity auto-segment", t_mouse_segment_headroom),
+        ("ProRes pipe and PNG parity", t_prores_pipe),
+    ]
+    for name, fn in gates:
         check(name, fn)
+    if "--full" in sys.argv:
+        registered = {fn for _, fn in gates}
+        for name, fn in list(globals().items()):
+            if name.startswith("t_") and callable(fn) and fn not in registered:
+                with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, DEPTH_MONITOR_HOME=home):
+                    dl.ENGINE = dl.Engine()
+                    check(name, fn)
     print("\n%d passed, %d failed" % (len(PASS), len(FAIL)))
     if FAIL:
         for name, exc in FAIL:

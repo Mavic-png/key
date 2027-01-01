@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -148,15 +149,19 @@ _W = {}          # per-worker state
 
 # ------------------------------------------------------------------ data
 
-def load_csv(path, hold=True, start=0.0, end=0.0):
+def load_csv(path, hold=None, start=0.0, end=0.0):
     header = None
     lower = None
     keycols = None
-    frames, t0 = [], None
+    series, prev, t0 = {}, {}, None
     long_rows = []
+    recorded_hold = False
     with open(path, encoding="utf-8-sig") as f:
         for ln in f:
             if not ln.strip() or ln.lstrip().startswith("#"):
+                if header is None and "tool=depth-live" in ln:
+                    match = re.search(r"schema_version=(\d+)", ln)
+                    recorded_hold = bool(match and int(match.group(1)) >= 2)
                 continue
             if header is None:
                 header = [h.strip() for h in ln.strip().split(",")]
@@ -193,27 +198,22 @@ def load_csv(path, hold=True, start=0.0, end=0.0):
                             row[name] = float(tok)
                         except ValueError:
                             row[name] = 0.0
-                frames.append((rel, row))
+                # Write each row straight to the per-key series. Retain only
+                # one previous row for legacy single-key firmware recordings.
+                if hold is True or (hold is None and not recorded_hold):
+                    if any(v > 0.05 and prev.get(k, 0.0) <= 0.05 for k, v in row.items()):
+                        for k, v in row.items():
+                            if v <= 0.05 and prev.get(k, 0.0) > 0.05:
+                                row[k] = prev[k]
+                    prev = row
+                for name, mm in row.items():
+                    series.setdefault(name, []).append((rel, mm))
             else:
                 long_rows.append(ln)
     if header is None:
         return {}, 0.0
 
     if keycols is not None:
-        if hold:
-            prev = {}
-            for _, row in frames:
-                rising = [n for n, v in row.items()
-                          if v > 0.05 and prev.get(n, 0.0) <= 0.05]
-                if rising:
-                    for n, v in list(row.items()):
-                        if v <= 0.05 and prev.get(n, 0.0) > 0.05:
-                            row[n] = prev[n]
-                prev = dict(row)
-        series = {}
-        for t, row in frames:
-            for name, mm in row.items():
-                series.setdefault(name, []).append((t, mm))
         if not series:
             return {}, 0.0
         return series, max(v[-1][0] for v in series.values())
@@ -806,9 +806,7 @@ def encode_segments(out_dir, movie, fps, n, jobs):
     """Encode the PNG sequence with one ffmpeg per chunk, then concat."""
     pattern = os.path.join(out_dir, "frame_%05d.png")
     per = int(math.ceil(n / float(jobs)))
-    seg_dir = out_dir + "-seg"
-    shutil.rmtree(seg_dir, ignore_errors=True)
-    os.makedirs(seg_dir)
+    seg_dir = tempfile.mkdtemp(prefix="segments-", dir=os.path.abspath(out_dir))
     procs, segs = [], []
     try:
         for k, start in enumerate(range(0, n, per)):
@@ -861,7 +859,7 @@ def encode_segments(out_dir, movie, fps, n, jobs):
 def encode_nvenc(out_dir, path, fps, jobs):
     """Fast preview via NVENC (no alpha) -- GPU encode, CPU PNG decode."""
     pattern = os.path.join(out_dir, "frame_%05d.png")
-    return subprocess.run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
+    return subprocess.run([FFMPEG, "-n", "-hide_banner", "-loglevel", "error",
                            "-framerate", str(fps), "-i", pattern,
                            "-vf", "format=rgb24",
                            "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23",
@@ -1055,14 +1053,22 @@ def main():
                             w, unit, gap, theme, kb_alpha, width_px)
                  for label, x, y, w in slots_def]
 
-    out_dir = args.out or (os.path.splitext(os.path.basename(args.csv))[0] + "-frames")
-    if os.path.isdir(out_dir):
-        shutil.rmtree(out_dir)
-    os.makedirs(out_dir)
+    target = os.path.abspath(args.out or (os.path.splitext(os.path.basename(args.csv))[0] + "-frames"))
+    out_fmt = "png" if args.png_only else args.format
+    keep = out_fmt == "png" or args.keep_frames
+    movie = target + (".webm" if out_fmt == "webm" else ".mov")
+    if (out_fmt != "png" and os.path.lexists(movie)) or (args.mp4 and os.path.lexists(args.mp4)):
+        print("output exists, choose another name")
+        return 2
+    if keep and os.path.lexists(target) and (not os.path.isdir(target) or os.listdir(target)):
+        print("frame directory must be empty: %s" % target)
+        return 2
+    if args.fps <= 0 or args.jobs < 0:
+        ap.error("invalid FPS or worker count")
 
     n = max(1, int(math.ceil(dur * args.fps)) + 1)
     # physical cores beat SMT here (drawing is memory-bound-ish)
-    jobs = args.jobs or max(1, (os.cpu_count() or 4) // 2)
+    jobs = args.jobs or min(max(1, (n + 29) // 30), max(1, (os.cpu_count() or 4) // 2))
     print("%d frames (%dx%d, %d fps, %.1fs), %d keys, %d workers"
           % (n, W, H, args.fps, dur, len(slots), jobs))
 
@@ -1079,19 +1085,36 @@ def main():
         else:
             print("bad --bg value, expected #RRGGBB or #RRGGBBAA")
             return 2
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".render-", dir=parent) as temp:
+        out_dir = target if keep else temp
+        if keep:
+            os.makedirs(out_dir, exist_ok=True)
+        staged = os.path.join(temp, os.path.basename(movie))
+        rc = _render(args, out_dir, out_fmt, staged, n, jobs, W, H, slots, series,
+                     bg, full_mm, mouse_art, mouse_samples, t0, dur)
+        if rc == 0 and out_fmt != "png":
+            if os.path.lexists(movie):
+                print("output appeared during export, refusing to overwrite")
+                return 2
+            os.rename(staged, movie)
+            print("video -> %s" % movie)
+        return rc
+
+
+def _render(args, out_dir, out_fmt, movie, n, jobs, W, H, slots, series,
+            bg, full_mm, mouse_art, mouse_samples, t0, dur):
+    import time
     cfg = dict(out=out_dir, fps=args.fps, size=(W, H), slots=slots, series=series,
                bg=bg, full=full_mm, ffmpeg=FFMPEG, mm=args.mm,
                mouse_art=mouse_art, mouse_samples=mouse_samples)
-    out_fmt = "png" if args.png_only else args.format
-    if jobs <= 1 or n < 40:
+    if jobs <= 1 or (n < 40 and not args.jobs):
         _init(cfg)
         _render_range((0, n))
     else:
-        if args.pipe and out_fmt == "prores":
-            seg_dir = os.path.join(out_dir, "..", os.path.basename(out_dir) + "-seg")
-            seg_dir = os.path.abspath(seg_dir)
-            shutil.rmtree(seg_dir, ignore_errors=True)
-            os.makedirs(seg_dir)
+        if args.pipe and out_fmt == "prores" and not (args.keep_frames or args.mp4):
+            seg_dir = tempfile.mkdtemp(prefix="segments-", dir=out_dir)
             chunk = int(math.ceil(n / float(jobs)))
             jobs_list = []
             for k, i in enumerate(range(0, n, chunk)):
@@ -1114,7 +1137,6 @@ def main():
                 return 4
             elapsed = time.perf_counter() - t0
             print("rendered+encoded in %.1fs (%.0f fps)" % (elapsed, n / max(0.001, elapsed)))
-            movie = out_dir + ".mov"
             lst = os.path.join(seg_dir, "list.txt")
             with open(lst, "w", encoding="utf-8") as f:
                 for _, _, path in jobs_list:
@@ -1126,7 +1148,6 @@ def main():
             if rc != 0:
                 print("concat failed")
                 return 3
-            print("video -> %s (ProRes 4444 with alpha)" % movie)
             return 0
         chunk = max(8, n // (jobs * 4))
         ranges = [(i, min(n, i + chunk)) for i in range(0, n, chunk)]
@@ -1160,15 +1181,11 @@ def main():
 
     t_enc = time.perf_counter()
     if out_fmt == "webm":
-        movie = out_dir + ".webm"
         print("encoding WebM (VP9 yuva420p alpha)…")
         rc = encode_webm(out_dir, movie, args.fps, jobs)
-        fmt_desc = "WebM VP9 with alpha"
     else:
-        movie = out_dir + ".mov"
         print("encoding with %d parallel segments…" % jobs)
         rc = encode_segments(out_dir, movie, args.fps, n, jobs)
-        fmt_desc = "ProRes 4444 with alpha"
     if rc != 0:
         print("ffmpeg failed")
         return 3
@@ -1182,9 +1199,6 @@ def main():
         else:
             print("preview -> %s (%.1fs, NVENC h264, no alpha)"
                   % (args.mp4, _t.perf_counter() - t_mp4))
-    if not args.keep_frames:
-        shutil.rmtree(out_dir, ignore_errors=True)
-    print("video -> %s (%s)" % (movie, fmt_desc))
     return 0
 
 

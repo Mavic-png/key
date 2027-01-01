@@ -7,7 +7,7 @@ Trigger comparison of your own recordings.
 
 ![overlay preview](docs/preview.png)
 
-Windows · Python 3.8+ · no driver, no injection, no keyboard hook.
+v1.22.0 · Windows · Python 3.8+ · no driver, no injection, no keyboard hook.
 
 ## What it does
 
@@ -34,14 +34,14 @@ python hid-probe.py listen
 python depth-probe.py measure --key W
 
 # 3. live monitor (opens http://127.0.0.1:8765)
-python depth-live.py
+python depth-live.py --port 8765
 
 # 4. video for Premiere: PNG sequence (fastest) or ProRes 4444
 python kb-frames.py recording.csv --alias Alt=LAlt --fps 60 --png-only
 python kb-frames.py recording.csv --alias Alt=LAlt --fps 60
 
 # 5. put it on the gameplay footage
-python compose.py game.mp4 kb-frames-out.mov -o final.mp4 --offset 0
+python compose.py game.mp4 recording-frames.mov -o final.mp4 --offset 0
 ```
 
 The process exits on its own when nobody is looking: close the page and after
@@ -56,8 +56,28 @@ alive forever, `--idle-exit 30` makes it quicker. There is also a
 | `Ctrl+Alt+R` | start / stop recording (saves on stop) |
 | `Ctrl+Alt+S` | save the current recording |
 
-Files land in `Documents\depth-recordings\` as `-long.csv` (event stream) and
-`-wide.csv` (fixed 100 Hz matrix, one column per key).
+Files land in a timestamped folder under `Documents\depth-recordings\`.
+Each folder contains `long.csv`, `wide.csv`, `meta.json` and, when available,
+`mouse.csv`. The root `latest.json` points to the most recently saved segment.
+
+### Recording and export safeguards in v1.22.0
+
+* Starting twice keeps the active recording. Calibration uses an exclusive
+  session and opens only the recording saved by that session. A failed save
+  blocks new recordings and idle exit. Use **重试保存** or Ctrl+Alt+S to retry
+  before closing the monitor. Unsaved data lives in memory until saved.
+* In live mode, at 240,000 mouse events the monitor starts a new segment
+  and saves the previous one in the background, including for manual capture.
+  Under sustained overload the 300,000-event cap may still discard old events.
+  See `mouse_dropped` in the segment metadata and the workbench warning.
+* The renderer refuses nonempty PNG directories and existing movies.
+  Use a new output name for each export. ProRes and WebM use private
+  temporary folders. The workbench requests piped ProRes rendering for
+  transparent clips of at least 30 seconds to reduce temporary disk use.
+* Schema v2 depth-live matrices already include held-key samples. The renderer
+  preserves their release timing. Legacy matrices retain the old hold heuristic.
+* With the Windows executable, place `kb-frames.py` next to the executable
+  for video export. Install Python, Pillow and FFmpeg for encoding.
 
 ## Data format
 
@@ -88,7 +108,7 @@ data, the monitor compares the reports against the OS key state and re-emits the
 held keys (`Engine.run_hold`). Without that, a recording shows one key at a time
 even though the live view shows several.
 
-## Rapid Trigger simulator (v1.21.0)
+## Rapid Trigger simulator
 
 The workbench (`/wb`) has an **RT 仿真** tab: it replays a saved recording
 through a virtual Rapid Trigger state machine, without touching the keyboard
@@ -110,8 +130,11 @@ waveform (grey = baseline, coloured = simulated RT).
   segments (resting noise → steady hold → strafe + fire) and opens the
   personal recommendation when the countdown ends.
 
-Threshold crossings are linearly interpolated between 100 Hz samples, so edge
-timing is sub-frame (<1 ms error). Double-key overlap stays a conservative
+Groups without a baseline actuation in the selected window receive no
+recommendation. When scoring a group, other movement keys use the baseline
+for shot stillness. Timing between 100 Hz samples is a linear estimate.
+If a sample crosses both the RT release threshold and the top dead zone,
+the simulator uses the first crossing for the release. Double-key overlap stays a conservative
 lower bound: the firmware streams one key at a time and `run_hold` keeps the
 previous key pressed in the OS state.
 
@@ -127,10 +150,14 @@ and Premiere imports it as an image sequence with alpha intact.
 ## Tests
 
 ```bash
-python test_pipeline.py
+python test_pipeline.py          # 38 workflow checks
+python test_pipeline.py --full   # all 78 checks, including legacy cases
 ```
 
-Thirty headless user-workflow gate checks, including the ones static reviews asked for:
+The full suite includes save retries, exclusive calibration, file preservation,
+RT interpolation, cache invalidation, mouse segmentation, ProRes pipe and PNG
+frame counts, and the earlier checks below. Install Node.js and FFmpeg with
+ffprobe for the optional JavaScript and video checks.
 
 * firmware switch-zero vs. real release (both orders)
 * hold re-emission when the mapping table is empty
@@ -168,7 +195,7 @@ Thirty headless user-workflow gate checks, including the ones static reviews ask
 * long+wide are committed as one versioned directory plus an atomic
   `latest.json` manifest
 * RT state machine: fixed 1.2 mm vs. 0.4/0.2 mm release lead, sub-frame edge
-  interpolation (<1 ms), continuous vs. non-continuous re-press, bottom-dead-zone
+  interpolation on synthetic linear ramps, continuous vs. non-continuous re-press, bottom-dead-zone
   hold-drop, resting chatter and finger-profile quantiles all match synthetic
   100 Hz waveforms
 * the 30-point grid recommendation runs on a 6,000-frame recording in under
@@ -188,7 +215,7 @@ MIT — see [LICENSE](LICENSE).
 
 ## Disclaimer
 
-Read-only measurement of your own hardware. It is not a cheat: no memory
+Measurement of your own hardware. Use `--no-wake` to disable the automatic HID notification request. It is not a cheat: no memory
 access, no driver, no input injection. It does poll `GetAsyncKeyState`, which
 some anti-cheat systems look at, so avoid running it alongside a competitive
 game.
